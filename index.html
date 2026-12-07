@@ -1,0 +1,2429 @@
+<html>
+
+<head>
+  <style></style>
+</head>
+
+<body>
+
+<script>
+
+//-------Hier einfügen---------------------------
+
+// Interaktiver 2-Manual-Kirchenorgel-Sequenzer & Partitur-Generator
+// 72 Register (36 je Manual, inkl. 64' & 32' labial und schnarrend), 37 Prospektpfeifen,
+// Zero-Allocation 88-Tasten-Audio-Pool + Multi-Rank Fourier-Synthese (Fanfaren & Voll-Tutti ohne Ruckler),
+// Web-MIDI, Zimbelstern ('*'), Schwellwerk, 16-stufige Crescendowalze & Numpad-Setzer
+// Manual II (Oben, Schwellwerk, C4-Fis5): Weiß = Q W E R T Z U I O P Ü  |  Schwarz = 2 3 5 6 7 9 0 ´
+// Manual I  (Unten, Hauptwerk, C3-Fis4):   Weiß = < Y X C V B N M , . -  |  Schwarz = A S F G H K L Ä
+// Setzer-Kombinationen (Ziffernblock):     Numpad 0 = Ab | Numpad 1-6 = Komb. 1-6 | Numpad 7 = Set | Numpad 8 = Frei | Numpad 9 = Tutti
+
+let playedEvents = [];
+let particles = [];
+
+let showStaff = true;
+let showScoreOnly = false;
+let currentScorePage = 0;
+let lastChordTime = 0;
+
+// Halte-Modus (damit man auch auf Laptop-Tastaturen mit Key-Ghosting 20+ Töne gleichzeitig stapeln kann)
+let holdModeActive = false;
+let heldLatchedKeys = new Set();
+
+// Sequenzer-Wiedergabe (Leertaste / Play-Button)
+let isPlayingSequence = false;
+let playbackIndex = 0;
+let playbackEventStartTime = 0;
+let playbackTargetDurationMs = 0;
+let playbackActiveVoices = [];
+
+// Tempo, Master-Volume, Schwellwerk & Crescendowalze
+let currentBPM = 120;
+let masterVolume = 1.0;
+let draggingMasterVol = false;
+
+let swellPedal = 0.85;
+let draggingSwell = false;
+
+let crescendoStep = 0;
+let draggingWalze = false;
+let walzeDragStartY = 0;
+let walzeDragStartStep = 0;
+
+// Web-MIDI
+let midiAccess = null;
+let midiSupported = (typeof navigator !== 'undefined' && typeof navigator.requestMIDIAccess === 'function');
+let midiStatusText = midiSupported ? "Suche MIDI..." : "Kein Web-MIDI";
+let midiInputs = [];
+let midiOutputs = [];
+let manual1MidiInputId = "none";
+let manual2MidiInputId = "none";
+let midiThruEnabled = false;
+let midiOutputId = "none";
+let showMidiMenu = false;
+
+// 16-stufige Crescendo-Reihenfolge über alle 72 Register (36 SW + 36 HW) + 2 Koppeln = 74 Züge
+const crescendoSteps = [
+  { sw: [4, 9],             hw: [],                 cp: []    }, // 1:  pp
+  { sw: [8, 11],            hw: [9],                cp: []    }, // 2
+  { sw: [10, 14],           hw: [7, 10],            cp: []    }, // 3
+  { sw: [6, 15],            hw: [11, 14],           cp: []    }, // 4
+  { sw: [12, 16],           hw: [6, 15],            cp: [0]   }, // 5:  Koppel II/I
+  { sw: [3, 13],            hw: [13, 16],           cp: []    }, // 6
+  { sw: [2, 18, 20],        hw: [5, 19],            cp: []    }, // 7
+  { sw: [5, 19, 21],        hw: [4, 20],            cp: []    }, // 8:  mf
+  { sw: [1, 22, 23],        hw: [3, 12, 18],        cp: []    }, // 9
+  { sw: [0, 7, 24],         hw: [2, 17, 21],        cp: []    }, // 10
+  { sw: [17, 25],           hw: [8, 22, 23],        cp: []    }, // 11: f
+  { sw: [26, 27],           hw: [1, 24, 25],        cp: []    }, // 12
+  { sw: [28, 32, 33],       hw: [0, 26, 27, 28],    cp: []    }, // 13: ff
+  { sw: [29, 31, 34],       hw: [29, 32, 33],       cp: []    }, // 14
+  { sw: [30, 35],           hw: [30, 31, 34],       cp: [1]   }, // 15: Sub I + Zungen
+  { sw: Array.from({length: 36}, (_, i) => i),
+    hw: Array.from({length: 36}, (_, i) => i),
+    cp: [0, 1] }                                                   // 16: Voll-Tutti (alle 72 Register + 2 Koppeln)
+];
+
+const decrescendoRemovalOrder = (() => {
+  let order = [];
+  for (let s = 15; s >= 0; s--) {
+    let stepObj = crescendoSteps[s];
+    for (let idx of stepObj.hw) {
+      if (!order.some(o => o.type === 'hw' && o.idx === idx)) order.push({ type: 'hw', idx });
+    }
+    for (let idx of stepObj.sw) {
+      if (!order.some(o => o.type === 'sw' && o.idx === idx)) order.push({ type: 'sw', idx });
+    }
+    for (let idx of stepObj.cp) {
+      if (!order.some(o => o.type === 'cp' && o.idx === idx)) order.push({ type: 'cp', idx });
+    }
+  }
+  return order;
+})();
+
+function getBeatMs() {
+  return 60000 / currentBPM;
+}
+
+function getTempoMarking(bpm) {
+  if (bpm < 60)  return "Largo";
+  if (bpm < 76)  return "Adagio";
+  if (bpm < 108) return "Andante";
+  if (bpm < 120) return "Moderato";
+  if (bpm < 168) return "Allegro";
+  return "Presto";
+}
+
+// Zimbelstern
+let zimbelsternActive = false;
+let zimbelAngle = 0;
+let nextZimbelChimeTime = 0;
+const zimbelBellFreqs = [2093.00, 2637.02, 3135.96, 3951.07, 4186.01, 5274.04];
+
+// Setzer-Speicher für die freie Kombination (36 Register je Manual)
+let setModeActive = false;
+let customPreset = {
+  swell: Array.from({length: 36}, (_, i) => (i === 4 || i === 14)),
+  great: Array.from({length: 36}, (_, i) => (i === 5 || i === 13 || i === 19)),
+  couplers: [false, false],
+  zimbel: false
+};
+
+// 88-Tasten-Metadaten (MIDI 21 = A0 bis MIDI 108 = C8)
+const noteNamesDe = ['C', 'Cis', 'D', 'Dis', 'E', 'F', 'Fis', 'G', 'Gis', 'A', 'Ais', 'H'];
+const diatonicStepsInOctave = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
+const isSharpInOctave = [false, true, false, true, false, false, true, false, true, false, true, false];
+
+function midiToFreq(midiNote) {
+  return 440.0 * Math.pow(2, (midiNote - 69) / 12);
+}
+
+function getMidiNoteMeta(midiNote) {
+  let pc = ((midiNote % 12) + 12) % 12;
+  let octave = Math.floor(midiNote / 12) - 1;
+  let baseName = noteNamesDe[pc];
+  let displayName = baseName;
+
+  if (octave <= 2) {
+    displayName = baseName + ",".repeat(3 - octave);
+  } else if (octave >= 5) {
+    displayName = baseName + (octave - 3);
+  }
+
+  let staffStep = (octave - 4) * 7 + diatonicStepsInOctave[pc];
+  let sharp = isSharpInOctave[pc];
+  let pipe = constrain(Math.round(map(midiNote, 21, 108, 0, 36)), 0, 36);
+
+  return {
+    midi: midiNote,
+    name: displayName,
+    freq: midiToFreq(midiNote),
+    staffStep,
+    sharp,
+    pipe
+  };
+}
+
+// 38 Computertasten (Manual II: C4..Fis5 | Manual I: C3..Fis4)
+const noteDefs = [
+  // --- MANUAL II (Oben: Schwellwerk, C4 bis Fis5) ---
+  { manual: 2, midi: 60, name: 'C',    key: 'Q', isBlack: false, freq: midiToFreq(60), staffStep: 0,   sharp: false },
+  { manual: 2, midi: 61, name: 'Cis',  key: '2', isBlack: true,  freq: midiToFreq(61), staffStep: 0,   sharp: true  },
+  { manual: 2, midi: 62, name: 'D',    key: 'W', isBlack: false, freq: midiToFreq(62), staffStep: 1,   sharp: false },
+  { manual: 2, midi: 63, name: 'Dis',  key: '3', isBlack: true,  freq: midiToFreq(63), staffStep: 1,   sharp: true  },
+  { manual: 2, midi: 64, name: 'E',    key: 'E', isBlack: false, freq: midiToFreq(64), staffStep: 2,   sharp: false },
+  { manual: 2, midi: 65, name: 'F',    key: 'R', isBlack: false, freq: midiToFreq(65), staffStep: 3,   sharp: false },
+  { manual: 2, midi: 66, name: 'Fis',  key: '5', isBlack: true,  freq: midiToFreq(66), staffStep: 3,   sharp: true  },
+  { manual: 2, midi: 67, name: 'G',    key: 'T', isBlack: false, freq: midiToFreq(67), staffStep: 4,   sharp: false },
+  { manual: 2, midi: 68, name: 'Gis',  key: '6', isBlack: true,  freq: midiToFreq(68), staffStep: 4,   sharp: true  },
+  { manual: 2, midi: 69, name: 'A',    key: 'Z', isBlack: false, freq: midiToFreq(69), staffStep: 5,   sharp: false },
+  { manual: 2, midi: 70, name: 'Ais',  key: '7', isBlack: true,  freq: midiToFreq(70), staffStep: 5,   sharp: true  },
+  { manual: 2, midi: 71, name: 'H',    key: 'U', isBlack: false, freq: midiToFreq(71), staffStep: 6,   sharp: false },
+  { manual: 2, midi: 72, name: 'C2',   key: 'I', isBlack: false, freq: midiToFreq(72), staffStep: 7,   sharp: false },
+  { manual: 2, midi: 73, name: 'Cis2', key: '9', isBlack: true,  freq: midiToFreq(73), staffStep: 7,   sharp: true  },
+  { manual: 2, midi: 74, name: 'D2',   key: 'O', isBlack: false, freq: midiToFreq(74), staffStep: 8,   sharp: false },
+  { manual: 2, midi: 75, name: 'Dis2', key: '0', isBlack: true,  freq: midiToFreq(75), staffStep: 8,   sharp: true  },
+  { manual: 2, midi: 76, name: 'E2',   key: 'P', isBlack: false, freq: midiToFreq(76), staffStep: 9,   sharp: false },
+  { manual: 2, midi: 77, name: 'F2',   key: 'Ü', isBlack: false, freq: midiToFreq(77), staffStep: 10,  sharp: false },
+  { manual: 2, midi: 78, name: 'Fis2', key: '´', isBlack: true,  freq: midiToFreq(78), staffStep: 10,  sharp: true  },
+
+  // --- MANUAL I (Unten: Hauptwerk, C3 bis Fis4) ---
+  { manual: 1, midi: 48, name: 'C,',   key: '<', isBlack: false, freq: midiToFreq(48), staffStep: -7,  sharp: false },
+  { manual: 1, midi: 49, name: 'Cis,', key: 'A', isBlack: true,  freq: midiToFreq(49), staffStep: -7,  sharp: true  },
+  { manual: 1, midi: 50, name: 'D,',   key: 'Y', isBlack: false, freq: midiToFreq(50), staffStep: -6,  sharp: false },
+  { manual: 1, midi: 51, name: 'Dis,', key: 'S', isBlack: true,  freq: midiToFreq(51), staffStep: -6,  sharp: true  },
+  { manual: 1, midi: 52, name: 'E,',   key: 'X', isBlack: false, freq: midiToFreq(52), staffStep: -5,  sharp: false },
+  { manual: 1, midi: 53, name: 'F,',   key: 'C', isBlack: false, freq: midiToFreq(53), staffStep: -4,  sharp: false },
+  { manual: 1, midi: 54, name: 'Fis,', key: 'F', isBlack: true,  freq: midiToFreq(54), staffStep: -4,  sharp: true  },
+  { manual: 1, midi: 55, name: 'G,',   key: 'V', isBlack: false, freq: midiToFreq(55), staffStep: -3,  sharp: false },
+  { manual: 1, midi: 56, name: 'Gis,', key: 'G', isBlack: true,  freq: midiToFreq(56), staffStep: -3,  sharp: true  },
+  { manual: 1, midi: 57, name: 'A,',   key: 'B', isBlack: false, freq: midiToFreq(57), staffStep: -2,  sharp: false },
+  { manual: 1, midi: 58, name: 'Ais,', key: 'H', isBlack: true,  freq: midiToFreq(58), staffStep: -2,  sharp: true  },
+  { manual: 1, midi: 59, name: 'H,',   key: 'N', isBlack: false, freq: midiToFreq(59), staffStep: -1,  sharp: false },
+  { manual: 1, midi: 60, name: 'C',    key: 'M', isBlack: false, freq: midiToFreq(60), staffStep: 0,   sharp: false },
+  { manual: 1, midi: 61, name: 'Cis',  key: 'K', isBlack: true,  freq: midiToFreq(61), staffStep: 0,   sharp: true  },
+  { manual: 1, midi: 62, name: 'D',    key: ',', isBlack: false, freq: midiToFreq(62), staffStep: 1,   sharp: false },
+  { manual: 1, midi: 63, name: 'Dis',  key: 'L', isBlack: true,  freq: midiToFreq(63), staffStep: 1,   sharp: true  },
+  { manual: 1, midi: 64, name: 'E',    key: '.', isBlack: false, freq: midiToFreq(64), staffStep: 2,   sharp: false },
+  { manual: 1, midi: 65, name: 'F',    key: '-', isBlack: false, freq: midiToFreq(65), staffStep: 3,   sharp: false },
+  { manual: 1, midi: 66, name: 'Fis',  key: 'Ä', isBlack: true,  freq: midiToFreq(66), staffStep: 3,   sharp: true  }
+];
+
+// ============================================================================
+// 36 REGISTER II. MANUAL (SCHWELLWERK) - Spalte 1 (0..17) & Spalte 2 (18..35)
+// ============================================================================
+let swellStops = [
+  // Spalte 1 (Fundament 64' - 4')
+  { label: "Graviss. 64'",    active: false, isReed: false }, // 0  (64' labial)
+  { label: "Untersatz 32'",   active: false, isReed: false }, // 1  (32' labial)
+  { label: "Subbass 16'",     active: false, isReed: false }, // 2
+  { label: "Quintatön 16'",   active: false, isReed: false }, // 3
+  { label: "Gedackt 8'",      active: true,  isReed: false }, // 4
+  { label: "Prinzipal 8'",    active: false, isReed: false }, // 5
+  { label: "Hohlflöte 8'",    active: false, isReed: false }, // 6
+  { label: "Flûte harm. 8'",  active: false, isReed: false }, // 7
+  { label: "Salicional 8'",   active: false, isReed: false }, // 8
+  { label: "Aeoline 8'",      active: false, isReed: false }, // 9
+  { label: "Vox celeste 8'",  active: false, isReed: false }, // 10
+  { label: "Unda maris 8'",   active: false, isReed: false }, // 11
+  { label: "Viola 8'",        active: false, isReed: false }, // 12
+  { label: "Oktave 4'",       active: false, isReed: false }, // 13
+  { label: "Rohrflöte 4'",    active: true,  isReed: false }, // 14
+  { label: "Fugara 4'",       active: false, isReed: false }, // 15
+  { label: "Traversfl. 4'",   active: false, isReed: false }, // 16
+  { label: "Violine 4'",      active: false, isReed: false }, // 17
+
+  // Spalte 2 (Aliquoten, Mixturen & Zungen 64' - 4')
+  { label: "Nasard 2⅔'",      active: false, isReed: false }, // 18
+  { label: "Oktave 2'",       active: false, isReed: false }, // 19
+  { label: "Waldflöte 2'",    active: false, isReed: false }, // 20
+  { label: "Piccolo 2'",      active: false, isReed: false }, // 21
+  { label: "Terz 1⅗'",        active: false, isReed: false }, // 22
+  { label: "Larigot 1⅓'",     active: false, isReed: false }, // 23
+  { label: "Sifflöte 1'",     active: false, isReed: false }, // 24
+  { label: "Harm.aeth. IV",   active: false, isReed: false }, // 25
+  { label: "Plein Jeu IV",    active: false, isReed: false }, // 26
+  { label: "Fourniture V",    active: false, isReed: false }, // 27
+  { label: "C-Bombarde 64'",  active: false, isReed: true  }, // 28 (64' schnarrend)
+  { label: "C-Fagott 32'",    active: false, isReed: true  }, // 29 (32' schnarrend)
+  { label: "Fagott 16'",      active: false, isReed: true  }, // 30
+  { label: "Posaune 16'",     active: false, isReed: true  }, // 31
+  { label: "Oboe 8'",         active: false, isReed: true  }, // 32
+  { label: "Tromp.harm. 8'",  active: false, isReed: true  }, // 33
+  { label: "Vox humana 8'",   active: false, isReed: true  }, // 34
+  { label: "Clairon 4'",      active: false, isReed: true  }  // 35
+];
+
+// ============================================================================
+// 36 REGISTER I. MANUAL (HAUPTWERK) - Spalte 1 (0..17) & Spalte 2 (18..35)
+// ============================================================================
+let greatStops = [
+  // Spalte 1 (Fundament 64' - 2⅔')
+  { label: "Majorbass 64'",   active: false, isReed: false }, // 0  (64' labial)
+  { label: "Großprinz. 32'",  active: false, isReed: false }, // 1  (32' labial)
+  { label: "Untersatz 32'",   active: false, isReed: false }, // 2  (32' labial)
+  { label: "Prinzipal 16'",   active: false, isReed: false }, // 3
+  { label: "Bordun 16'",      active: false, isReed: false }, // 4
+  { label: "Prinzipal 8'",    active: true,  isReed: false }, // 5
+  { label: "Oktavprinz. 8'",  active: false, isReed: false }, // 6
+  { label: "Doppelfl. 8'",    active: false, isReed: false }, // 7
+  { label: "Rohrflöte 8'",    active: false, isReed: false }, // 8
+  { label: "Gemshorn 8'",     active: false, isReed: false }, // 9
+  { label: "Gambe 8'",        active: false, isReed: false }, // 10
+  { label: "Spitzgamba 8'",   active: false, isReed: false }, // 11
+  { label: "Großquinte 5⅓'",  active: false, isReed: false }, // 12
+  { label: "Oktave 4'",       active: true,  isReed: false }, // 13
+  { label: "Spitzflöte 4'",   active: false, isReed: false }, // 14
+  { label: "Nachthorn 4'",    active: false, isReed: false }, // 15
+  { label: "Quinte 2⅔'",      active: false, isReed: false }, // 16
+  { label: "Terz 1⅗'",        active: false, isReed: false }, // 17
+
+  // Spalte 2 (Oktaven, Mixturen & Zungen 64' - 4')
+  { label: "Superokt. 2'",    active: true,  isReed: false }, // 18
+  { label: "Blockflöte 2'",   active: false, isReed: false }, // 19
+  { label: "Waldflöte 1'",    active: false, isReed: false }, // 20
+  { label: "Cornett V",       active: false, isReed: false }, // 21
+  { label: "Rauschpf. II",    active: false, isReed: false }, // 22
+  { label: "Mixtur IV",       active: true,  isReed: false }, // 23
+  { label: "Großmixtur VI",   active: false, isReed: false }, // 24
+  { label: "Scharff IV",      active: false, isReed: false }, // 25
+  { label: "Zimbel III",      active: false, isReed: false }, // 26
+  { label: "C-Trombone 64'",  active: false, isReed: true  }, // 27 (64' schnarrend)
+  { label: "C-Posaune 32'",   active: false, isReed: true  }, // 28 (32' schnarrend)
+  { label: "Bombarde 16'",    active: false, isReed: true  }, // 29
+  { label: "Dulzian 16'",     active: false, isReed: true  }, // 30
+  { label: "Trompete 8'",     active: false, isReed: true  }, // 31
+  { label: "Krummhorn 8'",    active: false, isReed: true  }, // 32
+  { label: "Trompeta Real",   active: false, isReed: true  }, // 33
+  { label: "Clarion 4'",      active: false, isReed: true  }, // 34
+  { label: "Zink 4'",         active: false, isReed: true  }  // 35
+];
+
+let couplers = [
+  { id: 'ii_to_i', label: "II / I", active: false },
+  { id: 'sub_i',   label: "Sub I",  active: false }
+];
+
+// Setzer-Buttons inkl. fester Numpad-Direktwahltasten (0..9)
+const presetButtons = [
+  { id: 'off',    label: "0",     numHint: "0" },
+  { id: 'tutti',  label: "Tutti", numHint: "9" },
+  { id: 'p1',     label: "1",     numHint: "1" },
+  { id: 'p2',     label: "2",     numHint: "2" },
+  { id: 'p3',     label: "3",     numHint: "3" },
+  { id: 'p4',     label: "4",     numHint: "4" },
+  { id: 'p5',     label: "5",     numHint: "5" },
+  { id: 'p6',     label: "6",     numHint: "6" },
+  { id: 'set',    label: "Set",   numHint: "7" },
+  { id: 'custom', label: "Frei",  numHint: "8" }
+];
+
+// Direktzuordnung der Numpad-Tasten (e.code) auf die einzelnen Kombinationen (kein Durchschalten!)
+const numpadPresetMap = {
+  'Numpad0': 'off',    'NumpadInsert':   'off',
+  'Numpad1': 'p1',     'NumpadEnd':      'p1',
+  'Numpad2': 'p2',     'NumpadDown':     'p2',
+  'Numpad3': 'p3',     'NumpadPageDown': 'p3',
+  'Numpad4': 'p4',     'NumpadLeft':     'p4',
+  'Numpad5': 'p5',     'NumpadClear':    'p5',
+  'Numpad6': 'p6',     'NumpadRight':    'p6',
+  'Numpad7': 'set',    'NumpadHome':     'set',
+  'Numpad8': 'custom', 'NumpadUp':       'custom',
+  'Numpad9': 'tutti',  'NumpadPageUp':   'tutti'
+};
+
+// Layout-Konstanten für die 2-spaltigen Register-Panels (je 18 Reihen)
+const PANEL_W      = 176;
+const PANEL_TOP_Y  = 160;
+const STOP_START_Y = 185;
+const STOP_STEP_Y  = 18.6;
+
+// ============================================================================
+// ZERO-ALLOCATION 88-TASTEN AUDIO-POOL + MULTI-RANK FOURIER SYNTHESE
+// ============================================================================
+let audioCtx;
+let masterBus;
+let masterVolumeGain;
+let swellFilterNode;
+let swellGainNode;
+let reverbNode;
+
+let currentGreatWave = null;
+let currentSwellWave = null;
+let currentGreatGainScale = 0.0;
+let currentSwellGainScale = 0.0;
+
+let voicePool = new Map();
+let activeVoicesMap = new Map();
+let heldKeys = new Array(noteDefs.length).fill(false);
+
+let modKeysDown = {
+  swellOpen: false,
+  swellClose: false,
+  walzeUp: false,
+  walzeDown: false
+};
+let lastWalzeStepTime = 0;
+
+const pipeSpectrumDefs = {
+  principal:        [{ r: 1, a: 1.00 }, { r: 2, a: 0.56 }, { r: 3, a: 0.28 }, { r: 4, a: 0.12 }],
+  octave_principal: [{ r: 1, a: 0.96 }, { r: 2, a: 0.68 }, { r: 3, a: 0.34 }, { r: 4, a: 0.14 }],
+  gedackt:          [{ r: 1, a: 1.00 }, { r: 3, a: 0.20 }],
+  hohlflute:        [{ r: 1, a: 1.04 }, { r: 2, a: 0.10 }, { r: 3, a: 0.14 }],
+  quintaton:        [{ r: 1, a: 0.95 }, { r: 3, a: 0.42 }, { r: 5, a: 0.06 }],
+  subbass32:        [{ r: 1, a: 1.15 }, { r: 2, a: 0.42 }, { r: 3, a: 0.20 }],
+  gravissima64:     [{ r: 1, a: 1.22 }, { r: 2, a: 0.94 }, { r: 3, a: 0.64 }, { r: 4, a: 0.34 }],
+  flute:            [{ r: 1, a: 1.00 }, { r: 2, a: 0.18 }],
+  spitzflute:       [{ r: 1, a: 0.98 }, { r: 2, a: 0.32 }, { r: 3, a: 0.14 }],
+  gemshorn:         [{ r: 1, a: 1.00 }, { r: 2, a: 0.36 }, { r: 3, a: 0.14 }],
+  nachthorn:        [{ r: 1, a: 1.05 }, { r: 2, a: 0.10 }],
+  string:           [{ r: 1, a: 0.88 }, { r: 2, a: 0.54 }, { r: 3, a: 0.36 }, { r: 4, a: 0.20 }, { r: 5, a: 0.08 }],
+  aeoline:          [{ r: 1, a: 0.90 }, { r: 2, a: 0.46 }, { r: 3, a: 0.28 }, { r: 4, a: 0.14 }],
+  celeste:          [{ r: 1, a: 0.86 }, { r: 2, a: 0.52 }, { r: 3, a: 0.32 }, { r: 4, a: 0.16 }],
+  unda_maris:       [{ r: 1, a: 0.94 }, { r: 2, a: 0.18 }],
+  fagott:           [{ r: 1, a: 0.95 }, { r: 2, a: 0.82 }, { r: 3, a: 0.68 }, { r: 4, a: 0.48 }, { r: 5, a: 0.30 }, { r: 6, a: 0.16 }],
+  oboe:             [{ r: 1, a: 0.78 }, { r: 2, a: 0.88 }, { r: 3, a: 0.80 }, { r: 4, a: 0.50 }, { r: 5, a: 0.30 }, { r: 6, a: 0.16 }],
+  vox_humana:       [{ r: 1, a: 0.82 }, { r: 2, a: 0.45 }, { r: 3, a: 0.76 }, { r: 4, a: 0.32 }, { r: 5, a: 0.54 }, { r: 6, a: 0.20 }, { r: 7, a: 0.26 }],
+  trumpet:          [{ r: 1, a: 0.90 }, { r: 2, a: 0.94 }, { r: 3, a: 0.84 }, { r: 4, a: 0.72 }, { r: 5, a: 0.56 }, { r: 6, a: 0.40 }, { r: 7, a: 0.26 }],
+  bombarde:         [{ r: 1, a: 1.00 }, { r: 2, a: 1.02 }, { r: 3, a: 0.92 }, { r: 4, a: 0.80 }, { r: 5, a: 0.68 }, { r: 6, a: 0.54 }, { r: 7, a: 0.42 }, { r: 8, a: 0.30 }],
+  spanish_trumpet:  [
+    { r: 1, a: 0.88 }, { r: 2, a: 1.00 }, { r: 3, a: 1.04 }, { r: 4, a: 0.98 },
+    { r: 5, a: 0.90 }, { r: 6, a: 0.82 }, { r: 7, a: 0.72 }, { r: 8, a: 0.62 },
+    { r: 9, a: 0.52 }, { r: 10, a: 0.42 }, { r: 11, a: 0.32 }, { r: 12, a: 0.24 }
+  ]
+};
+
+function compileManualCompositeWave(rankList) {
+  if (!audioCtx || rankList.length === 0) {
+    return { wave: null, gainScale: 0.0 };
+  }
+
+  const MAX_H = 512;
+  let powerSum = new Float32Array(MAX_H + 1);
+  let phaseAcc = new Float32Array(MAX_H + 1);
+  let totalEnergy = 0;
+
+  for (let rk of rankList) {
+    let spec = pipeSpectrumDefs[rk.profile] || pipeSpectrumDefs.principal;
+    let baseMult = round(rk.footMult * 8);
+    for (let h of spec) {
+      let idx = baseMult * h.r;
+      if (idx >= 1 && idx <= MAX_H) {
+        let amp = rk.vol * h.a;
+        powerSum[idx] += amp * amp;
+        phaseAcc[idx] += idx * 0.73 + rk.phaseSeed;
+        totalEnergy += amp * amp;
+      }
+    }
+  }
+
+  let real = new Float32Array(MAX_H + 1);
+  let imag = new Float32Array(MAX_H + 1);
+  let normFactor = Math.sqrt(Math.max(1.0, totalEnergy));
+
+  for (let i = 1; i <= MAX_H; i++) {
+    if (powerSum[i] > 0) {
+      let mag = Math.sqrt(powerSum[i]) / normFactor;
+      real[i] = mag * Math.sin(phaseAcc[i]);
+      imag[i] = mag * Math.cos(phaseAcc[i]);
+    }
+  }
+
+  let wave = audioCtx.createPeriodicWave(real, imag, { disableNormalization: false });
+  let loudness = constrain(0.26 + 0.065 * Math.log2(1 + rankList.length), 0.26, 0.64);
+  return { wave, gainScale: loudness };
+}
+
+function collectSwellRanks(scale) {
+  let list = [];
+  if (swellStops[0].active)  list.push({ footMult: 0.125, vol: 1.15 * scale, profile: 'gravissima64', phaseSeed: 0.1 });
+  if (swellStops[1].active)  list.push({ footMult: 0.25,  vol: 1.08 * scale, profile: 'subbass32',    phaseSeed: 0.4 });
+  if (swellStops[2].active)  list.push({ footMult: 0.5,   vol: 0.98 * scale, profile: 'gedackt',      phaseSeed: 0.7 });
+  if (swellStops[3].active)  list.push({ footMult: 0.5,   vol: 0.90 * scale, profile: 'quintaton',    phaseSeed: 1.1 });
+  if (swellStops[4].active)  list.push({ footMult: 1.0,   vol: 1.00 * scale, profile: 'gedackt',      phaseSeed: 1.5 });
+  if (swellStops[5].active)  list.push({ footMult: 1.0,   vol: 1.04 * scale, profile: 'principal',    phaseSeed: 1.9 });
+  if (swellStops[6].active)  list.push({ footMult: 1.0,   vol: 0.92 * scale, profile: 'hohlflute',    phaseSeed: 2.3 });
+  if (swellStops[7].active)  list.push({ footMult: 1.0,   vol: 0.94 * scale, profile: 'flute',        phaseSeed: 2.7 });
+  if (swellStops[8].active)  list.push({ footMult: 1.0,   vol: 0.82 * scale, profile: 'string',       phaseSeed: 3.1 });
+  if (swellStops[9].active)  list.push({ footMult: 1.0,   vol: 0.76 * scale, profile: 'aeoline',      phaseSeed: 3.5 });
+  if (swellStops[10].active) list.push({ footMult: 1.0,   vol: 0.80 * scale, profile: 'celeste',      phaseSeed: 3.9 });
+  if (swellStops[11].active) list.push({ footMult: 1.0,   vol: 0.80 * scale, profile: 'unda_maris',   phaseSeed: 4.3 });
+  if (swellStops[12].active) list.push({ footMult: 1.0,   vol: 0.84 * scale, profile: 'string',       phaseSeed: 4.7 });
+  if (swellStops[13].active) list.push({ footMult: 2.0,   vol: 0.82 * scale, profile: 'principal',    phaseSeed: 5.1 });
+  if (swellStops[14].active) list.push({ footMult: 2.0,   vol: 0.74 * scale, profile: 'flute',        phaseSeed: 5.5 });
+  if (swellStops[15].active) list.push({ footMult: 2.0,   vol: 0.70 * scale, profile: 'string',       phaseSeed: 5.9 });
+  if (swellStops[16].active) list.push({ footMult: 2.0,   vol: 0.72 * scale, profile: 'hohlflute',    phaseSeed: 6.3 });
+  if (swellStops[17].active) list.push({ footMult: 2.0,   vol: 0.68 * scale, profile: 'aeoline',      phaseSeed: 6.7 });
+  if (swellStops[18].active) list.push({ footMult: 3.0,   vol: 0.50 * scale, profile: 'flute',        phaseSeed: 7.1 });
+  if (swellStops[19].active) list.push({ footMult: 4.0,   vol: 0.54 * scale, profile: 'principal',    phaseSeed: 7.5 });
+  if (swellStops[20].active) list.push({ footMult: 4.0,   vol: 0.46 * scale, profile: 'flute',        phaseSeed: 7.9 });
+  if (swellStops[21].active) list.push({ footMult: 4.0,   vol: 0.44 * scale, profile: 'spitzflute',   phaseSeed: 8.3 });
+  if (swellStops[22].active) list.push({ footMult: 5.0,   vol: 0.42 * scale, profile: 'flute',        phaseSeed: 8.7 });
+  if (swellStops[23].active) list.push({ footMult: 6.0,   vol: 0.38 * scale, profile: 'flute',        phaseSeed: 9.1 });
+  if (swellStops[24].active) list.push({ footMult: 8.0,   vol: 0.34 * scale, profile: 'flute',        phaseSeed: 9.5 });
+  if (swellStops[25].active) {
+    list.push({ footMult: 2.0, vol: 0.30 * scale, profile: 'aeoline', phaseSeed: 9.8 });
+    list.push({ footMult: 3.0, vol: 0.26 * scale, profile: 'aeoline', phaseSeed: 10.1 });
+    list.push({ footMult: 4.0, vol: 0.22 * scale, profile: 'aeoline', phaseSeed: 10.4 });
+  }
+  if (swellStops[26].active) {
+    list.push({ footMult: 2.0, vol: 0.38 * scale, profile: 'principal', phaseSeed: 10.7 });
+    list.push({ footMult: 3.0, vol: 0.32 * scale, profile: 'principal', phaseSeed: 11.0 });
+    list.push({ footMult: 4.0, vol: 0.26 * scale, profile: 'principal', phaseSeed: 11.3 });
+  }
+  if (swellStops[27].active) {
+    list.push({ footMult: 3.0, vol: 0.34 * scale, profile: 'principal', phaseSeed: 11.6 });
+    list.push({ footMult: 4.0, vol: 0.28 * scale, profile: 'principal', phaseSeed: 11.9 });
+    list.push({ footMult: 6.0, vol: 0.22 * scale, profile: 'principal', phaseSeed: 12.2 });
+  }
+  if (swellStops[28].active) list.push({ footMult: 0.125, vol: 1.24 * scale, profile: 'bombarde',   phaseSeed: 12.5 });
+  if (swellStops[29].active) list.push({ footMult: 0.25,  vol: 1.12 * scale, profile: 'fagott',     phaseSeed: 12.8 });
+  if (swellStops[30].active) list.push({ footMult: 0.5,   vol: 0.96 * scale, profile: 'fagott',     phaseSeed: 13.1 });
+  if (swellStops[31].active) list.push({ footMult: 0.5,   vol: 1.16 * scale, profile: 'bombarde',   phaseSeed: 13.4 });
+  if (swellStops[32].active) list.push({ footMult: 1.0,   vol: 0.80 * scale, profile: 'oboe',       phaseSeed: 13.7 });
+  if (swellStops[33].active) list.push({ footMult: 1.0,   vol: 0.92 * scale, profile: 'trumpet',    phaseSeed: 14.0 });
+  if (swellStops[34].active) list.push({ footMult: 1.0,   vol: 0.80 * scale, profile: 'vox_humana', phaseSeed: 14.3 });
+  if (swellStops[35].active) list.push({ footMult: 2.0,   vol: 0.78 * scale, profile: 'trumpet',    phaseSeed: 14.6 });
+  return list;
+}
+
+function collectGreatRanks(scale) {
+  let list = [];
+  if (greatStops[0].active)  list.push({ footMult: 0.125, vol: 1.18 * scale, profile: 'gravissima64',    phaseSeed: 0.2 });
+  if (greatStops[1].active)  list.push({ footMult: 0.25,  vol: 1.08 * scale, profile: 'principal',       phaseSeed: 0.5 });
+  if (greatStops[2].active)  list.push({ footMult: 0.25,  vol: 1.08 * scale, profile: 'subbass32',       phaseSeed: 0.8 });
+  if (greatStops[3].active)  list.push({ footMult: 0.5,   vol: 1.02 * scale, profile: 'principal',       phaseSeed: 1.2 });
+  if (greatStops[4].active)  list.push({ footMult: 0.5,   vol: 0.98 * scale, profile: 'gedackt',         phaseSeed: 1.6 });
+  if (greatStops[5].active)  list.push({ footMult: 1.0,   vol: 1.06 * scale, profile: 'principal',       phaseSeed: 2.0 });
+  if (greatStops[6].active)  list.push({ footMult: 1.0,   vol: 0.96 * scale, profile: 'octave_principal',phaseSeed: 2.4 });
+  if (greatStops[7].active)  list.push({ footMult: 1.0,   vol: 0.94 * scale, profile: 'hohlflute',       phaseSeed: 2.8 });
+  if (greatStops[8].active)  list.push({ footMult: 1.0,   vol: 0.88 * scale, profile: 'flute',           phaseSeed: 3.2 });
+  if (greatStops[9].active)  list.push({ footMult: 1.0,   vol: 0.84 * scale, profile: 'gemshorn',        phaseSeed: 3.6 });
+  if (greatStops[10].active) list.push({ footMult: 1.0,   vol: 0.82 * scale, profile: 'string',          phaseSeed: 4.0 });
+  if (greatStops[11].active) list.push({ footMult: 1.0,   vol: 0.80 * scale, profile: 'aeoline',         phaseSeed: 4.4 });
+  if (greatStops[12].active) list.push({ footMult: 1.5,   vol: 0.58 * scale, profile: 'principal',       phaseSeed: 4.8 });
+  if (greatStops[13].active) list.push({ footMult: 2.0,   vol: 0.82 * scale, profile: 'principal',       phaseSeed: 5.2 });
+  if (greatStops[14].active) list.push({ footMult: 2.0,   vol: 0.74 * scale, profile: 'spitzflute',      phaseSeed: 5.6 });
+  if (greatStops[15].active) list.push({ footMult: 2.0,   vol: 0.76 * scale, profile: 'nachthorn',       phaseSeed: 6.0 });
+  if (greatStops[16].active) list.push({ footMult: 3.0,   vol: 0.52 * scale, profile: 'principal',       phaseSeed: 6.4 });
+  if (greatStops[17].active) list.push({ footMult: 5.0,   vol: 0.44 * scale, profile: 'flute',           phaseSeed: 6.8 });
+  if (greatStops[18].active) list.push({ footMult: 4.0,   vol: 0.54 * scale, profile: 'principal',       phaseSeed: 7.2 });
+  if (greatStops[19].active) list.push({ footMult: 4.0,   vol: 0.46 * scale, profile: 'flute',           phaseSeed: 7.6 });
+  if (greatStops[20].active) list.push({ footMult: 8.0,   vol: 0.36 * scale, profile: 'flute',           phaseSeed: 8.0 });
+  if (greatStops[21].active) {
+    list.push({ footMult: 1.0, vol: 0.36 * scale, profile: 'flute', phaseSeed: 8.4 });
+    list.push({ footMult: 2.0, vol: 0.34 * scale, profile: 'flute', phaseSeed: 8.7 });
+    list.push({ footMult: 3.0, vol: 0.30 * scale, profile: 'flute', phaseSeed: 9.0 });
+    list.push({ footMult: 5.0, vol: 0.24 * scale, profile: 'flute', phaseSeed: 9.3 });
+  }
+  if (greatStops[22].active) {
+    list.push({ footMult: 3.0, vol: 0.34 * scale, profile: 'principal', phaseSeed: 9.6 });
+    list.push({ footMult: 4.0, vol: 0.30 * scale, profile: 'principal', phaseSeed: 9.9 });
+  }
+  if (greatStops[23].active) {
+    list.push({ footMult: 3.0, vol: 0.34 * scale, profile: 'principal', phaseSeed: 10.2 });
+    list.push({ footMult: 4.0, vol: 0.28 * scale, profile: 'principal', phaseSeed: 10.5 });
+    list.push({ footMult: 6.0, vol: 0.22 * scale, profile: 'principal', phaseSeed: 10.8 });
+  }
+  if (greatStops[24].active) {
+    list.push({ footMult: 2.0, vol: 0.34 * scale, profile: 'principal', phaseSeed: 11.1 });
+    list.push({ footMult: 3.0, vol: 0.30 * scale, profile: 'principal', phaseSeed: 11.4 });
+    list.push({ footMult: 4.0, vol: 0.24 * scale, profile: 'principal', phaseSeed: 11.7 });
+  }
+  if (greatStops[25].active) {
+    list.push({ footMult: 4.0, vol: 0.26 * scale, profile: 'principal', phaseSeed: 12.0 });
+    list.push({ footMult: 6.0, vol: 0.20 * scale, profile: 'principal', phaseSeed: 12.3 });
+  }
+  if (greatStops[26].active) {
+    list.push({ footMult: 8.0,  vol: 0.20 * scale, profile: 'principal', phaseSeed: 12.6 });
+    list.push({ footMult: 12.0, vol: 0.16 * scale, profile: 'principal', phaseSeed: 12.9 });
+  }
+  if (greatStops[27].active) list.push({ footMult: 0.125, vol: 1.26 * scale, profile: 'bombarde',        phaseSeed: 13.2 });
+  if (greatStops[28].active) list.push({ footMult: 0.25,  vol: 1.18 * scale, profile: 'bombarde',        phaseSeed: 13.5 });
+  if (greatStops[29].active) list.push({ footMult: 0.5,   vol: 1.12 * scale, profile: 'bombarde',        phaseSeed: 13.8 });
+  if (greatStops[30].active) list.push({ footMult: 0.5,   vol: 0.94 * scale, profile: 'fagott',          phaseSeed: 14.1 });
+  if (greatStops[31].active) list.push({ footMult: 1.0,   vol: 0.92 * scale, profile: 'trumpet',         phaseSeed: 14.4 });
+  if (greatStops[32].active) list.push({ footMult: 1.0,   vol: 0.84 * scale, profile: 'vox_humana',      phaseSeed: 14.7 });
+  if (greatStops[33].active) list.push({ footMult: 1.0,   vol: 1.24 * scale, profile: 'spanish_trumpet', phaseSeed: 15.0 });
+  if (greatStops[34].active) list.push({ footMult: 2.0,   vol: 0.78 * scale, profile: 'trumpet',         phaseSeed: 15.3 });
+  if (greatStops[35].active) list.push({ footMult: 2.0,   vol: 0.72 * scale, profile: 'oboe',            phaseSeed: 15.6 });
+  return list;
+}
+
+function rebuildCompositeStopWaves() {
+  if (!audioCtx) return;
+
+  let swRanks = collectSwellRanks(0.95);
+  let swRes = compileManualCompositeWave(swRanks);
+  currentSwellWave = swRes.wave;
+  currentSwellGainScale = swRes.gainScale;
+
+  let hwRanks = collectGreatRanks(1.0);
+  if (couplers[1].active) {
+    let subRanks = collectGreatRanks(0.65).map(r => ({
+      footMult: r.footMult * 0.5,
+      vol: r.vol,
+      profile: r.profile,
+      phaseSeed: r.phaseSeed + 3.7
+    }));
+    hwRanks.push(...subRanks);
+  }
+  let hwRes = compileManualCompositeWave(hwRanks);
+  currentGreatWave = hwRes.wave;
+  currentGreatGainScale = hwRes.gainScale;
+
+  let now = audioCtx.currentTime;
+  for (let [voiceKey, info] of activeVoicesMap.entries()) {
+    let slot = voicePool.get(voiceKey);
+    if (!slot) continue;
+    applySlotActiveGates(slot, info.manual, now);
+  }
+}
+
+function applySlotActiveGates(slot, manual, now) {
+  let targetHwGain = 0.00001;
+  let targetSwGain = 0.00001;
+
+  if (manual === 2) {
+    if (currentSwellWave) {
+      slot.swOsc.setPeriodicWave(currentSwellWave);
+      targetSwGain = currentSwellGainScale;
+    }
+  } else {
+    if (currentGreatWave) {
+      slot.hwOsc.setPeriodicWave(currentGreatWave);
+      targetHwGain = currentGreatGainScale;
+    }
+    if (couplers[0].active && currentSwellWave) {
+      slot.swOsc.setPeriodicWave(currentSwellWave);
+      targetSwGain = currentSwellGainScale * 0.90;
+    }
+  }
+
+  slot.hwGain.gain.cancelScheduledValues(now);
+  slot.hwGain.gain.setTargetAtTime(targetHwGain, now, 0.012);
+
+  slot.swGain.gain.cancelScheduledValues(now);
+  slot.swGain.gain.setTargetAtTime(targetSwGain, now, 0.012);
+}
+
+// ============================================================================
+// SEQUENZER-WIEDERGABE DER AUFGENOMMENEN PARTITUR (LEERTASTE / PLAY-BUTTON)
+// ============================================================================
+function startScorePlayback() {
+  if (playedEvents.length === 0) return;
+  stopScorePlayback();
+  initOrganAudio();
+
+  isPlayingSequence = true;
+  playbackIndex = 0;
+  triggerPlaybackEvent(0);
+}
+
+function triggerPlaybackEvent(idx) {
+  for (let v of playbackActiveVoices) {
+    stopOrganNote(v.manual, v.midi);
+    sendMIDIOutNote(v.manual, v.midi, 0, false);
+  }
+  playbackActiveVoices = [];
+
+  if (idx >= playedEvents.length) {
+    isPlayingSequence = false;
+    return;
+  }
+
+  let ev = playedEvents[idx];
+  playbackIndex = idx;
+  playbackEventStartTime = millis();
+
+  let maxBeats = 0.25;
+  for (let n of ev.notes) {
+    let beats = 4.0 / (n.noteValue || 4);
+    if (beats > maxBeats) maxBeats = beats;
+  }
+  playbackTargetDurationMs = max(140, maxBeats * getBeatMs());
+
+  for (let n of ev.notes) {
+    startOrganNote(n.manual, n.midi);
+    sendMIDIOutNote(n.manual, n.midi, 96, true);
+    playbackActiveVoices.push({ manual: n.manual, midi: n.midi });
+  }
+}
+
+function updateScorePlayback() {
+  if (!isPlayingSequence) return;
+  if (millis() - playbackEventStartTime >= playbackTargetDurationMs) {
+    triggerPlaybackEvent(playbackIndex + 1);
+  }
+}
+
+function stopScorePlayback() {
+  for (let v of playbackActiveVoices) {
+    stopOrganNote(v.manual, v.midi);
+    sendMIDIOutNote(v.manual, v.midi, 0, false);
+  }
+  playbackActiveVoices = [];
+  isPlayingSequence = false;
+}
+
+// ============================================================================
+// WEB-MIDI
+// ============================================================================
+function initWebMIDI() {
+  if (!midiSupported) {
+    midiStatusText = "Browser ohne Web-MIDI";
+    return;
+  }
+  navigator.requestMIDIAccess({ sysex: false }).then(onMIDISuccess, () => {
+    midiStatusText = "MIDI-Zugriff blockiert";
+  });
+}
+
+function onMIDISuccess(access) {
+  midiAccess = access;
+  refreshMIDIDevices();
+  midiAccess.onstatechange = refreshMIDIDevices;
+}
+
+function refreshMIDIDevices() {
+  if (!midiAccess) return;
+
+  midiInputs = [];
+  for (let input of midiAccess.inputs.values()) {
+    midiInputs.push({ id: input.id, name: input.name || ("MIDI In " + (midiInputs.length + 1)), port: input });
+    input.onmidimessage = (msg) => handleIncomingMIDIMessage(input.id, msg);
+  }
+
+  midiOutputs = [];
+  for (let output of midiAccess.outputs.values()) {
+    midiOutputs.push({ id: output.id, name: output.name || ("MIDI Out " + (midiOutputs.length + 1)), port: output });
+  }
+
+  if (manual1MidiInputId !== "none" && !midiInputs.some(d => d.id === manual1MidiInputId)) manual1MidiInputId = "none";
+  if (manual2MidiInputId !== "none" && !midiInputs.some(d => d.id === manual2MidiInputId)) manual2MidiInputId = "none";
+  if (midiOutputId !== "none" && !midiOutputs.some(d => d.id === midiOutputId)) midiOutputId = "none";
+
+  if (midiInputs.length > 0 && manual1MidiInputId === "none" && manual2MidiInputId === "none") {
+    manual1MidiInputId = midiInputs[0].id;
+    if (midiInputs.length >= 2) manual2MidiInputId = midiInputs[1].id;
+  }
+  if (midiOutputs.length > 0 && midiOutputId === "none") midiOutputId = midiOutputs[0].id;
+
+  midiStatusText = midiInputs.length === 0 ? "Kein MIDI-Gerät" : (midiInputs.length + " MIDI-Gerät(e)");
+}
+
+function handleIncomingMIDIMessage(deviceId, event) {
+  if (!event || !event.data || event.data.length < 2) return;
+  let status = event.data[0] & 0xF0;
+  let data1  = event.data[1];
+  let data2  = event.data.length > 2 ? event.data[2] : 0;
+
+  let targetManuals = [];
+  if (manual1MidiInputId === deviceId) targetManuals.push(1);
+  if (manual2MidiInputId === deviceId) targetManuals.push(2);
+
+  if (status === 0xB0 && (data1 === 11 || data1 === 1) && targetManuals.length > 0) {
+    swellPedal = constrain(data2 / 127.0, 0.0, 1.0);
+    updateSwellAudio();
+    return;
+  }
+
+  if (targetManuals.length === 0 || data1 < 21 || data1 > 108) return;
+
+  if (status === 0x90 && data2 > 0) {
+    if (isPlayingSequence) stopScorePlayback();
+    for (let m of targetManuals) {
+      if (!activeVoicesMap.has(m + "_" + data1)) {
+        startOrganNote(m, data1);
+        recordNoteOn(m, data1);
+        sendMIDIOutNote(m, data1, data2, true);
+      }
+    }
+  } else if (status === 0x80 || (status === 0x90 && data2 === 0)) {
+    for (let m of targetManuals) {
+      if (activeVoicesMap.has(m + "_" + data1)) {
+        stopOrganNote(m, data1);
+        recordNoteOff(m, data1);
+        sendMIDIOutNote(m, data1, 0, false);
+      }
+    }
+  }
+}
+
+function sendMIDIOutNote(manual, midiNote, velocity, isNoteOn) {
+  if (!midiThruEnabled || midiOutputId === "none") return;
+  let outObj = midiOutputs.find(o => o.id === midiOutputId);
+  if (!outObj || !outObj.port) return;
+  let channel = (manual === 2) ? 1 : 0;
+  let statusByte = (isNoteOn ? 0x90 : 0x80) | channel;
+  try { outObj.port.send([statusByte, midiNote & 0x7F, (isNoteOn ? velocity : 0) & 0x7F]); } catch (e) {}
+}
+
+function cycleMidiInputForManual(manualNum) {
+  let options = ["none", ...midiInputs.map(d => d.id)];
+  let currentId = (manualNum === 1) ? manual1MidiInputId : manual2MidiInputId;
+  let nextId = options[(options.indexOf(currentId) + 1) % options.length];
+  if (manualNum === 1) {
+    manual1MidiInputId = nextId;
+    if (midiInputs.length === 1 && nextId !== "none") manual2MidiInputId = "none";
+  } else {
+    manual2MidiInputId = nextId;
+    if (midiInputs.length === 1 && nextId !== "none") manual1MidiInputId = "none";
+  }
+}
+
+function cycleMidiOutputDevice() {
+  let options = ["none", ...midiOutputs.map(d => d.id)];
+  midiOutputId = options[(options.indexOf(midiOutputId) + 1) % options.length];
+}
+
+function getShortDeviceName(id, list) {
+  if (id === "none") return "Aus";
+  let item = list.find(d => d.id === id);
+  if (!item) return "Aus";
+  return item.name.length > 18 ? item.name.slice(0, 17) + "…" : item.name;
+}
+
+function getStaffStepYOffset(staffStep, lineSpacing) {
+  return (5 - staffStep * 0.5) * lineSpacing;
+}
+
+function durationToNoteValue(ms) {
+  let beat = getBeatMs();
+  if (ms >= beat * 3.0)   return 1;
+  if (ms >= beat * 1.5)   return 2;
+  if (ms >= beat * 0.72)  return 4;
+  if (ms >= beat * 0.36)  return 8;
+  if (ms >= beat * 0.18)  return 16;
+  return 32;
+}
+
+function updateNotationDurations() {
+  if (isPlayingSequence) return;
+  let now = millis();
+  for (let i = playedEvents.length - 1; i >= 0; i--) {
+    let ev = playedEvents[i];
+    let hasActive = false;
+    for (let item of ev.notes) {
+      if (item.active) {
+        hasActive = true;
+        item.durationMs = now - item.startTime;
+        item.noteValue = durationToNoteValue(item.durationMs);
+      }
+    }
+    if (!hasActive) break;
+  }
+}
+
+const codeToKeyMap = {
+  'KeyQ': 'Q', 'Digit2': '2', 'KeyW': 'W', 'Digit3': '3', 'KeyE': 'E',
+  'KeyR': 'R', 'Digit5': '5', 'KeyT': 'T', 'Digit6': '6', 'KeyY': 'Z',
+  'Digit7': '7', 'KeyU': 'U', 'KeyI': 'I', 'Digit9': '9', 'KeyO': 'O',
+  'Digit0': '0', 'KeyP': 'P', 'BracketLeft': 'Ü', 'Equal': '´',
+  'IntlBackslash': '<', 'KeyA': 'A', 'KeyZ': 'Y', 'KeyS': 'S', 'KeyX': 'X',
+  'KeyC': 'C', 'KeyF': 'F', 'KeyV': 'V', 'KeyG': 'G', 'KeyB': 'B',
+  'KeyH': 'H', 'KeyN': 'N', 'KeyM': 'M', 'KeyK': 'K', 'Comma': ',',
+  'KeyL': 'L', 'Period': '.', 'Slash': '-', 'Quote': 'Ä'
+};
+
+function normalizeKey(e) {
+  if (e.code && codeToKeyMap[e.code]) {
+    if (e.code === 'KeyY' && e.key && e.key.toUpperCase() === 'Y') return 'Y';
+    if (e.code === 'KeyZ' && e.key && e.key.toUpperCase() === 'Z') return 'Z';
+    return codeToKeyMap[e.code];
+  }
+  let k = e.key ? e.key.toUpperCase() : '';
+  if (e.key === '´' || e.key === '`' || e.key === 'Dead') return '´';
+  if (e.key === '<' || e.key === '>') return '<';
+  return k;
+}
+
+function syncWalzeToCurrentStops() {
+  let activeCount = 0;
+  for (let s of swellStops) if (s.active) activeCount++;
+  for (let g of greatStops) if (g.active) activeCount++;
+  for (let c of couplers)   if (c.active) activeCount++;
+
+  crescendoStep = (activeCount === 0) ? 0 : constrain(ceil((activeCount / 74) * 16), 1, 16);
+}
+
+function updateMasterVolumeAudio() {
+  if (!audioCtx || !masterVolumeGain) return;
+  masterVolumeGain.gain.setTargetAtTime(masterVolume, audioCtx.currentTime, 0.02);
+}
+
+function updateSwellAudio() {
+  if (!audioCtx || !swellFilterNode || !swellGainNode) return;
+  let now = audioCtx.currentTime;
+  let cutoff = 420 * Math.pow(30, swellPedal);
+  let vol = 0.16 + 0.84 * Math.pow(swellPedal, 1.3);
+  swellFilterNode.frequency.setTargetAtTime(cutoff, now, 0.03);
+  swellGainNode.gain.setTargetAtTime(vol, now, 0.03);
+}
+
+function updateActiveVoicesLive() {
+  rebuildCompositeStopWaves();
+}
+
+function setCrescendoStep(newStep) {
+  newStep = constrain(round(newStep), 0, 16);
+  if (newStep === crescendoStep) return;
+
+  if (newStep > crescendoStep) {
+    for (let s = crescendoStep; s < newStep; s++) {
+      let stepObj = crescendoSteps[s];
+      for (let idx of stepObj.sw) swellStops[idx].active = true;
+      for (let idx of stepObj.hw) greatStops[idx].active = true;
+      for (let idx of stepObj.cp) couplers[idx].active   = true;
+    }
+    if (newStep === 16) {
+      for (let s of swellStops) s.active = true;
+      for (let g of greatStops) g.active = true;
+      for (let c of couplers)   c.active = true;
+    }
+  } else {
+    if (newStep === 0) {
+      for (let s of swellStops) s.active = false;
+      for (let g of greatStops) g.active = false;
+      for (let c of couplers)   c.active = false;
+    } else {
+      let currentActive = 0;
+      for (let s of swellStops) if (s.active) currentActive++;
+      for (let g of greatStops) if (g.active) currentActive++;
+      for (let c of couplers)   if (c.active) currentActive++;
+
+      let targetActive = floor((newStep / 16) * 74);
+      if (targetActive >= currentActive) {
+        targetActive = max(0, currentActive - max(1, crescendoStep - newStep));
+      }
+
+      let toRemove = currentActive - targetActive;
+      for (let item of decrescendoRemovalOrder) {
+        if (toRemove <= 0) break;
+        if (item.type === 'sw' && swellStops[item.idx].active) { swellStops[item.idx].active = false; toRemove--; }
+        else if (item.type === 'hw' && greatStops[item.idx].active) { greatStops[item.idx].active = false; toRemove--; }
+        else if (item.type === 'cp' && couplers[item.idx].active) { couplers[item.idx].active = false; toRemove--; }
+      }
+    }
+  }
+
+  crescendoStep = newStep;
+  updateActiveVoicesLive();
+}
+
+function toggleZimbelstern() {
+  zimbelsternActive = !zimbelsternActive;
+  if (zimbelsternActive) {
+    initOrganAudio();
+    nextZimbelChimeTime = millis();
+    triggerZimbelBell();
+  }
+}
+
+function toggleHoldMode() {
+  holdModeActive = !holdModeActive;
+  if (!holdModeActive) {
+    releaseAllLatchedNotes();
+  }
+}
+
+function releaseAllLatchedNotes() {
+  let now = millis();
+  for (let idx of heldLatchedKeys) {
+    heldKeys[idx] = false;
+    let nDef = noteDefs[idx];
+    stopOrganNote(nDef.manual, nDef.midi);
+    recordNoteOff(nDef.manual, nDef.midi);
+    sendMIDIOutNote(nDef.manual, nDef.midi, 0, false);
+  }
+  heldLatchedKeys.clear();
+  for (let ev of playedEvents) {
+    for (let item of ev.notes) {
+      if (item.active) {
+        item.durationMs = now - item.startTime;
+        item.noteValue = durationToNoteValue(item.durationMs);
+        item.active = false;
+      }
+    }
+  }
+}
+
+function applyRegistration(swArr, hwArr, cplArr, zimb) {
+  for (let i = 0; i < swellStops.length; i++) swellStops[i].active = Boolean(swArr[i]);
+  for (let i = 0; i < greatStops.length; i++) greatStops[i].active = Boolean(hwArr[i]);
+  for (let i = 0; i < couplers.length; i++)   couplers[i].active   = Boolean(cplArr[i]);
+  zimbelsternActive = zimb;
+  if (zimbelsternActive) {
+    initOrganAudio();
+    nextZimbelChimeTime = millis();
+    triggerZimbelBell();
+  }
+  syncWalzeToCurrentStops();
+  updateActiveVoicesLive();
+}
+
+function handlePresetClick(id) {
+  if (id === 'off') {
+    applyRegistration(new Array(36).fill(false), new Array(36).fill(false), [false, false], false);
+    setModeActive = false;
+  } else if (id === 'tutti') {
+    applyRegistration(new Array(36).fill(true), new Array(36).fill(true), [true, true], zimbelsternActive);
+    setModeActive = false;
+  } else if (id === 'p1') {
+    let sw = new Array(36).fill(false), hw = new Array(36).fill(false);
+    [2, 4, 8, 9, 10, 11, 14, 16].forEach(i => sw[i] = true);
+    [8, 9].forEach(i => hw[i] = true);
+    applyRegistration(sw, hw, [false, false], false);
+    setModeActive = false;
+  } else if (id === 'p2') {
+    let sw = new Array(36).fill(false), hw = new Array(36).fill(false);
+    [3, 5, 13, 19, 26].forEach(i => sw[i] = true);
+    [3, 5, 6, 13, 16, 18, 23].forEach(i => hw[i] = true);
+    applyRegistration(sw, hw, [true, false], false);
+    setModeActive = false;
+  } else if (id === 'p3') {
+    let sw = new Array(36).fill(false), hw = new Array(36).fill(false);
+    [4, 14, 18, 22, 23].forEach(i => sw[i] = true);
+    [4, 5, 21, 33].forEach(i => hw[i] = true);
+    applyRegistration(sw, hw, [false, false], false);
+    setModeActive = false;
+  } else if (id === 'p4') {
+    let sw = new Array(36).fill(false), hw = new Array(36).fill(false);
+    [2, 5, 7, 8, 10, 13, 30, 31, 32, 33, 35].forEach(i => sw[i] = true);
+    [3, 4, 5, 7, 10, 13].forEach(i => hw[i] = true);
+    applyRegistration(sw, hw, [true, true], false);
+    setModeActive = false;
+  } else if (id === 'p5') {
+    let sw = new Array(36).fill(false), hw = new Array(36).fill(false);
+    [1, 2, 5, 13, 19, 26, 27, 29, 31, 33, 35].forEach(i => sw[i] = true);
+    [1, 3, 5, 6, 13, 18, 23, 24, 28, 29, 31, 34].forEach(i => hw[i] = true);
+    applyRegistration(sw, hw, [true, false], false);
+    setModeActive = false;
+  } else if (id === 'p6') {
+    let sw = new Array(36).fill(false), hw = new Array(36).fill(false);
+    [0, 1, 2, 5, 25, 27, 28, 29, 34].forEach(i => sw[i] = true);
+    [0, 1, 2, 3, 5, 12, 24, 26, 27, 28, 33].forEach(i => hw[i] = true);
+    applyRegistration(sw, hw, [true, true], true);
+    setModeActive = false;
+  } else if (id === 'set') {
+    setModeActive = !setModeActive;
+  } else if (id === 'custom') {
+    if (setModeActive) {
+      customPreset.swell = swellStops.map(s => s.active);
+      customPreset.great = greatStops.map(s => s.active);
+      customPreset.couplers = couplers.map(c => c.active);
+      customPreset.zimbel = zimbelsternActive;
+      setModeActive = false;
+    } else {
+      applyRegistration(customPreset.swell, customPreset.great, customPreset.couplers, customPreset.zimbel);
+    }
+  }
+}
+
+function recordNoteOn(manual, midiNote) {
+  let meta = getMidiNoteMeta(midiNote);
+  let now = millis();
+  let lastEvent = playedEvents.length > 0 ? playedEvents[playedEvents.length - 1] : null;
+  let noteObj = {
+    manual,
+    midi: midiNote,
+    name: meta.name,
+    freq: meta.freq,
+    staffStep: meta.staffStep,
+    sharp: meta.sharp,
+    startTime: now,
+    durationMs: 0,
+    noteValue: 32,
+    active: true
+  };
+
+  if (lastEvent && (now - lastChordTime < 95)) {
+    if (!lastEvent.notes.some(n => n.midi === midiNote && n.manual === manual)) {
+      lastEvent.notes.push(noteObj);
+      lastEvent.notes.sort((a, b) => a.freq - b.freq);
+    }
+  } else {
+    playedEvents.push({ notes: [noteObj], startTime: now });
+    lastChordTime = now;
+  }
+}
+
+function recordNoteOff(manual, midiNote) {
+  let now = millis();
+  for (let i = playedEvents.length - 1; i >= 0; i--) {
+    let ev = playedEvents[i];
+    let found = false;
+    for (let item of ev.notes) {
+      if (item.midi === midiNote && item.manual === manual && item.active) {
+        item.durationMs = now - item.startTime;
+        item.noteValue = durationToNoteValue(item.durationMs);
+        item.active = false;
+        found = true;
+      }
+    }
+    if (found) break;
+  }
+}
+
+function setup() {
+  createCanvas(800, 650);
+  rectMode(CORNER);
+  ellipseMode(CENTER);
+  syncWalzeToCurrentStops();
+  initWebMIDI();
+
+  window.addEventListener('keydown', function(e) {
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Slash", "Backspace", "Tab"].indexOf(e.code) > -1) {
+      e.preventDefault();
+    }
+
+    // Feste Direktwahltasten auf dem Numpad (0..9) für alle Setzer-Kombinationen (inkl. Tutti)
+    if (e.code && numpadPresetMap[e.code]) {
+      e.preventDefault();
+      if (!e.repeat) {
+        handlePresetClick(numpadPresetMap[e.code]);
+      }
+      return;
+    }
+
+    if (e.code === 'Tab') {
+      if (!e.repeat) toggleHoldMode();
+      return;
+    }
+
+    if (e.code === 'Space') {
+      if (!e.repeat) {
+        if (isPlayingSequence) stopScorePlayback();
+        else startScorePlayback();
+      }
+      return;
+    }
+
+    if (e.key === '*') {
+      if (!e.repeat) toggleZimbelstern();
+      return;
+    }
+
+    if (e.code === 'Backspace' || e.code === 'Delete') {
+      if (!e.repeat && playedEvents.length > 0) {
+        if (isPlayingSequence) stopScorePlayback();
+        playedEvents.pop();
+        let maxPages = max(1, ceil(playedEvents.length / 36));
+        currentScorePage = constrain(currentScorePage, 0, maxPages - 1);
+      }
+      return;
+    }
+
+    if (!e.repeat) {
+      if (e.key === '#' || e.key === '\'') {
+        showScoreOnly = !showScoreOnly;
+        if (showScoreOnly) currentScorePage = max(0, ceil(playedEvents.length / 36) - 1);
+        return;
+      }
+      if (e.key === '§') {
+        showStaff = !showStaff;
+        return;
+      }
+      if (e.key === '+' || e.key === '=') {
+        if (isPlayingSequence) stopScorePlayback();
+        playedEvents = [];
+        currentScorePage = 0;
+        return;
+      }
+    }
+
+    if (showScoreOnly) {
+      if (e.code === 'ArrowLeft' && !e.repeat && currentScorePage > 0) { currentScorePage--; return; }
+      if (e.code === 'ArrowRight' && !e.repeat) {
+        let maxPages = max(1, ceil(playedEvents.length / 36));
+        if (currentScorePage < maxPages - 1) currentScorePage++;
+        return;
+      }
+    } else {
+      if (e.code === 'ArrowRight') { modKeysDown.swellOpen = true; return; }
+      if (e.code === 'ArrowLeft')  { modKeysDown.swellClose = true; return; }
+    }
+
+    if (e.code === 'ArrowUp') {
+      if (!e.repeat) { setCrescendoStep(crescendoStep + 1); lastWalzeStepTime = millis(); }
+      modKeysDown.walzeUp = true;
+      return;
+    }
+    if (e.code === 'ArrowDown') {
+      if (!e.repeat) { setCrescendoStep(crescendoStep - 1); lastWalzeStepTime = millis(); }
+      modKeysDown.walzeDown = true;
+      return;
+    }
+
+    if (e.repeat) return;
+
+    let k = normalizeKey(e);
+    let noteIndex = noteDefs.findIndex(n => n.key === k);
+    if (noteIndex !== -1) {
+      if (isPlayingSequence) stopScorePlayback();
+      let nDef = noteDefs[noteIndex];
+      if (holdModeActive) {
+        if (heldLatchedKeys.has(noteIndex)) {
+          heldLatchedKeys.delete(noteIndex);
+          heldKeys[noteIndex] = false;
+          stopOrganNote(nDef.manual, nDef.midi);
+          recordNoteOff(nDef.manual, nDef.midi);
+          sendMIDIOutNote(nDef.manual, nDef.midi, 0, false);
+        } else {
+          heldLatchedKeys.add(noteIndex);
+          heldKeys[noteIndex] = true;
+          startOrganNote(nDef.manual, nDef.midi);
+          recordNoteOn(nDef.manual, nDef.midi);
+          sendMIDIOutNote(nDef.manual, nDef.midi, 100, true);
+        }
+      } else if (!heldKeys[noteIndex]) {
+        heldKeys[noteIndex] = true;
+        startOrganNote(nDef.manual, nDef.midi);
+        recordNoteOn(nDef.manual, nDef.midi);
+        sendMIDIOutNote(nDef.manual, nDef.midi, 100, true);
+      }
+    }
+  }, false);
+
+  window.addEventListener('keyup', function(e) {
+    if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Space", "Backspace", "Tab"].indexOf(e.code) > -1) {
+      e.preventDefault();
+    }
+    if (e.code && numpadPresetMap[e.code]) return;
+    if (e.code === 'ArrowRight') { modKeysDown.swellOpen = false; return; }
+    if (e.code === 'ArrowLeft')  { modKeysDown.swellClose = false; return; }
+    if (e.code === 'ArrowUp')    { modKeysDown.walzeUp = false; return; }
+    if (e.code === 'ArrowDown')  { modKeysDown.walzeDown = false; return; }
+
+    if (holdModeActive) return;
+
+    let k = normalizeKey(e);
+    let noteIndex = noteDefs.findIndex(n => n.key === k);
+    if (noteIndex !== -1) {
+      heldKeys[noteIndex] = false;
+      let nDef = noteDefs[noteIndex];
+      stopOrganNote(nDef.manual, nDef.midi);
+      recordNoteOff(nDef.manual, nDef.midi);
+      sendMIDIOutNote(nDef.manual, nDef.midi, 0, false);
+    }
+  }, false);
+
+  window.addEventListener('blur', function() {
+    let now = millis();
+    stopScorePlayback();
+    modKeysDown.swellOpen = modKeysDown.swellClose = modKeysDown.walzeUp = modKeysDown.walzeDown = false;
+    heldLatchedKeys.clear();
+    for (let i = 0; i < noteDefs.length; i++) heldKeys[i] = false;
+    for (let voiceKey of Array.from(activeVoicesMap.keys())) {
+      let [mStr, midiStr] = voiceKey.split('_');
+      stopOrganNote(int(mStr), int(midiStr));
+      sendMIDIOutNote(int(mStr), int(midiStr), 0, false);
+    }
+    for (let ev of playedEvents) {
+      for (let item of ev.notes) {
+        if (item.active) {
+          item.durationMs = now - item.startTime;
+          item.noteValue = durationToNoteValue(item.durationMs);
+          item.active = false;
+        }
+      }
+    }
+  });
+}
+
+function mousePressed() {
+  if (mouseX >= 678 && mouseX <= 786 && mouseY >= 16 && mouseY <= 46) {
+    draggingMasterVol = true;
+    masterVolume = constrain(map(mouseX, 686, 778, 0.0, 1.5), 0.0, 1.5);
+    updateMasterVolumeAudio();
+    return;
+  }
+
+  if (mouseX >= 10 && mouseX <= 62 && mouseY >= 14 && mouseY <= 42) { showStaff = !showStaff; return; }
+  if (mouseX >= 10 && mouseX <= 62 && mouseY >= 47 && mouseY <= 75) {
+    showMidiMenu = !showMidiMenu;
+    if (showMidiMenu && midiAccess) refreshMIDIDevices();
+    return;
+  }
+  if (mouseX >= 10 && mouseX <= 62 && mouseY >= 80 && mouseY <= 108) {
+    if (isPlayingSequence) stopScorePlayback(); else startScorePlayback();
+    return;
+  }
+  if (mouseX >= 10 && mouseX <= 62 && mouseY >= 113 && mouseY <= 141) {
+    toggleHoldMode();
+    return;
+  }
+
+  if (showMidiMenu) {
+    let mx = 70, my = 47, mw = 255, mh = 166;
+    if (mouseX >= mx && mouseX <= mx + mw && mouseY >= my && mouseY <= my + mh) {
+      if (mouseX >= mx + mw - 24 && mouseX <= mx + mw - 6 && mouseY >= my + 6 && mouseY <= my + 24) { showMidiMenu = false; return; }
+      if (mouseY >= my + 32 && mouseY <= my + 54) { cycleMidiInputForManual(1); return; }
+      if (mouseY >= my + 58 && mouseY <= my + 80) { cycleMidiInputForManual(2); return; }
+      if (mouseY >= my + 84 && mouseY <= my + 106) { midiThruEnabled = !midiThruEnabled; return; }
+      if (mouseY >= my + 110 && mouseY <= my + 132) { cycleMidiOutputDevice(); return; }
+      if (mouseY >= my + 136 && mouseY <= my + 158) { if (midiAccess) refreshMIDIDevices(); else initWebMIDI(); return; }
+      return;
+    } else {
+      showMidiMenu = false;
+    }
+  }
+
+  if (showScoreOnly) return;
+
+  // 1. Linkes 2-spaltiges Register-Panel (II. Schwellwerk: 36 Register = 2 x 18)
+  for (let i = 0; i < swellStops.length; i++) {
+    let col = floor(i / 18);
+    let row = i % 18;
+    let cellX = 12 + col * 86;
+    let ry = STOP_START_Y + row * STOP_STEP_Y;
+    if (mouseX >= cellX && mouseX <= cellX + 84 && abs(mouseY - ry) <= 8.5) {
+      swellStops[i].active = !swellStops[i].active;
+      syncWalzeToCurrentStops();
+      updateActiveVoicesLive();
+      return;
+    }
+  }
+
+  // Koppeln unten im linken Panel
+  for (let i = 0; i < couplers.length; i++) {
+    let cx = 56 + i * 80;
+    let cy = 532;
+    if (abs(mouseX - cx) <= 34 && abs(mouseY - cy) <= 8.5) {
+      couplers[i].active = !couplers[i].active;
+      syncWalzeToCurrentStops();
+      updateActiveVoicesLive();
+      return;
+    }
+  }
+
+  // 2. Rechtes 2-spaltiges Register-Panel (I. Hauptwerk: 36 Register = 2 x 18)
+  for (let i = 0; i < greatStops.length; i++) {
+    let col = floor(i / 18);
+    let row = i % 18;
+    let cellX = 618 + col * 86;
+    let ry = STOP_START_Y + row * STOP_STEP_Y;
+    if (mouseX >= cellX && mouseX <= cellX + 84 && abs(mouseY - ry) <= 8.5) {
+      greatStops[i].active = !greatStops[i].active;
+      syncWalzeToCurrentStops();
+      updateActiveVoicesLive();
+      return;
+    }
+  }
+
+  // 3. Zimbelstern
+  let clickedZimbelStop = (mouseX >= 618 && mouseX <= 788 && abs(mouseY - 532) <= 9.0);
+  let clickedStarInProspekt = (dist(mouseX, mouseY, 400, 198) <= 22);
+  if (clickedZimbelStop || clickedStarInProspekt) {
+    toggleZimbelstern();
+    return;
+  }
+
+  // 4. Tempo
+  if (mouseY >= 548 && mouseY <= 578) {
+    if (mouseX >= 254 && mouseX <= 268) { currentBPM = max(40, currentBPM - 5); return; }
+    if (mouseX > 268 && mouseX < 284) { currentBPM = 120; return; }
+    if (mouseX >= 284 && mouseX <= 298) { currentBPM = min(240, currentBPM + 5); return; }
+  }
+
+  // 5. Schwelltritt
+  if (mouseX >= 486 && mouseX <= 512 && mouseY >= 548 && mouseY <= 578) {
+    draggingSwell = true;
+    swellPedal = constrain(map(mouseY, 576, 550, 0, 1), 0, 1);
+    updateSwellAudio();
+    return;
+  }
+
+  // 6. Crescendowalze
+  if (mouseX >= 516 && mouseX <= 544 && mouseY >= 548 && mouseY <= 578) {
+    draggingWalze = true;
+    walzeDragStartY = mouseY;
+    walzeDragStartStep = crescendoStep;
+    return;
+  }
+
+  // 7. Setzer
+  let startBtnX = 236, btnSpacing = 33, btnW = 30;
+  for (let i = 0; i < presetButtons.length; i++) {
+    let bx = startBtnX + i * btnSpacing;
+    if (mouseX >= bx && mouseX <= bx + btnW && abs(mouseY - 598) <= 10) {
+      handlePresetClick(presetButtons[i].id);
+      return;
+    }
+  }
+}
+
+function mouseDragged() {
+  if (draggingMasterVol) {
+    masterVolume = constrain(map(mouseX, 686, 778, 0.0, 1.5), 0.0, 1.5);
+    updateMasterVolumeAudio();
+  }
+  if (draggingSwell) {
+    swellPedal = constrain(map(mouseY, 576, 550, 0, 1), 0, 1);
+    updateSwellAudio();
+  }
+  if (draggingWalze) {
+    let deltaSteps = round((walzeDragStartY - mouseY) / 3.5);
+    setCrescendoStep(walzeDragStartStep + deltaSteps);
+  }
+}
+
+function mouseReleased() {
+  draggingMasterVol = draggingSwell = draggingWalze = false;
+}
+
+// ============================================================================
+// INITIALISIERUNG DER AUDIO-ENGINE & DES PERMANENTEN 88-TASTEN-VOICE-POOLS
+// ============================================================================
+function initOrganAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  if (masterBus) return;
+
+  let limiter = audioCtx.createDynamicsCompressor();
+  limiter.threshold.setValueAtTime(-1.0, audioCtx.currentTime);
+  limiter.knee.setValueAtTime(12, audioCtx.currentTime);
+  limiter.ratio.setValueAtTime(3.0, audioCtx.currentTime);
+  limiter.attack.setValueAtTime(0.015, audioCtx.currentTime);
+  limiter.release.setValueAtTime(0.25, audioCtx.currentTime);
+
+  reverbNode = audioCtx.createConvolver();
+  let sampleRate = audioCtx.sampleRate;
+  let length = sampleRate * 3.6;
+  let impulse = audioCtx.createBuffer(2, length, sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    let data = impulse.getChannelData(ch);
+    for (let i = 0; i < length; i++) {
+      let t = i / sampleRate;
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-t * 1.5) * (t < 0.03 ? (t / 0.03) : 1.0);
+    }
+  }
+  reverbNode.buffer = impulse;
+
+  let reverbFilter = audioCtx.createBiquadFilter();
+  reverbFilter.type = 'lowpass';
+  reverbFilter.frequency.setValueAtTime(2900, audioCtx.currentTime);
+
+  let dryGain = audioCtx.createGain();
+  let wetGain = audioCtx.createGain();
+  dryGain.gain.setValueAtTime(0.95, audioCtx.currentTime);
+  wetGain.gain.setValueAtTime(0.62, audioCtx.currentTime);
+
+  masterBus = audioCtx.createGain();
+  masterBus.gain.setValueAtTime(0.88, audioCtx.currentTime);
+
+  masterVolumeGain = audioCtx.createGain();
+  masterVolumeGain.gain.setValueAtTime(masterVolume, audioCtx.currentTime);
+
+  swellFilterNode = audioCtx.createBiquadFilter();
+  swellFilterNode.type = 'lowpass';
+  swellFilterNode.Q.setValueAtTime(0.5, audioCtx.currentTime);
+
+  swellGainNode = audioCtx.createGain();
+  swellFilterNode.connect(swellGainNode);
+  swellGainNode.connect(masterBus);
+  updateSwellAudio();
+
+  masterBus.connect(dryGain);
+  masterBus.connect(reverbNode);
+  reverbNode.connect(reverbFilter);
+  reverbFilter.connect(wetGain);
+
+  dryGain.connect(limiter);
+  wetGain.connect(limiter);
+  limiter.connect(masterVolumeGain);
+  masterVolumeGain.connect(audioCtx.destination);
+
+  rebuildCompositeStopWaves();
+
+  let now = audioCtx.currentTime;
+  for (let manual = 1; manual <= 2; manual++) {
+    for (let midi = 21; midi <= 108; midi++) {
+      let key = manual + '_' + midi;
+      let baseSubFreq = midiToFreq(midi) * 0.125;
+
+      let hwOsc = audioCtx.createOscillator();
+      let hwGain = audioCtx.createGain();
+      hwOsc.frequency.setValueAtTime(baseSubFreq, now);
+      hwOsc.detune.setValueAtTime((Math.random() - 0.5) * 1.4, now);
+      hwGain.gain.setValueAtTime(0.00001, now);
+      if (currentGreatWave) hwOsc.setPeriodicWave(currentGreatWave);
+      hwOsc.connect(hwGain);
+      hwGain.connect(masterBus);
+      hwOsc.start(now);
+
+      let swOsc = audioCtx.createOscillator();
+      let swGain = audioCtx.createGain();
+      swOsc.frequency.setValueAtTime(baseSubFreq, now);
+      swOsc.detune.setValueAtTime((Math.random() - 0.5) * 1.8, now);
+      swGain.gain.setValueAtTime(0.00001, now);
+      if (currentSwellWave) swOsc.setPeriodicWave(currentSwellWave);
+      swOsc.connect(swGain);
+      swGain.connect(swellFilterNode);
+      swOsc.start(now);
+
+      voicePool.set(key, { hwOsc, hwGain, swOsc, swGain });
+    }
+  }
+}
+
+function triggerZimbelBell() {
+  initOrganAudio();
+  if (!audioCtx || !masterBus) return;
+  let now = audioCtx.currentTime;
+  let baseFreq = random(zimbelBellFreqs) * (1 + random(-0.003, 0.003));
+  let partials = [{ ratio: 1.0, amp: 0.055, decay: 1.1 }, { ratio: 2.0, amp: 0.032, decay: 0.7 }, { ratio: 2.76, amp: 0.018, decay: 0.45 }];
+
+  partials.forEach(p => {
+    if (baseFreq * p.ratio > 15500) return;
+    let osc = audioCtx.createOscillator();
+    let gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(baseFreq * p.ratio, now);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.linearRampToValueAtTime(p.amp, now + 0.005);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + p.decay);
+    osc.connect(gain);
+    gain.connect(masterBus);
+    osc.start(now);
+    osc.stop(now + p.decay + 0.04);
+  });
+
+  for (let i = 0; i < 3; i++) particles.push(new GoldParticle(400 + random(-14, 14), 198 + random(-14, 14)));
+}
+
+function startOrganNote(manual, midiNote) {
+  initOrganAudio();
+  let voiceKey = manual + '_' + midiNote;
+  if (activeVoicesMap.has(voiceKey)) return;
+
+  let slot = voicePool.get(voiceKey);
+  if (!slot) return;
+
+  let now = audioCtx.currentTime;
+  activeVoicesMap.set(voiceKey, { manual, midi: midiNote, freq: midiToFreq(midiNote) });
+  applySlotActiveGates(slot, manual, now);
+}
+
+function stopOrganNote(manual, midiNote) {
+  let voiceKey = manual + '_' + midiNote;
+  if (!activeVoicesMap.has(voiceKey) || !audioCtx) return;
+
+  activeVoicesMap.delete(voiceKey);
+  let slot = voicePool.get(voiceKey);
+  if (!slot) return;
+
+  let now = audioCtx.currentTime;
+  slot.hwGain.gain.cancelScheduledValues(now);
+  slot.hwGain.gain.setTargetAtTime(0.00001, now, 0.045);
+
+  slot.swGain.gain.cancelScheduledValues(now);
+  slot.swGain.gain.setTargetAtTime(0.00001, now, 0.045);
+}
+
+function updatePedalAndWalzeControls() {
+  let swellChanged = false;
+  if (modKeysDown.swellOpen)  { swellPedal = min(1.0, swellPedal + 0.016); swellChanged = true; }
+  if (modKeysDown.swellClose) { swellPedal = max(0.0, swellPedal - 0.016); swellChanged = true; }
+  if (swellChanged) updateSwellAudio();
+
+  let now = millis();
+  if (modKeysDown.walzeUp && now - lastWalzeStepTime > 320) {
+    setCrescendoStep(crescendoStep + 1);
+    lastWalzeStepTime = now;
+  }
+  if (modKeysDown.walzeDown && now - lastWalzeStepTime > 320) {
+    setCrescendoStep(crescendoStep - 1);
+    lastWalzeStepTime = now;
+  }
+}
+
+function draw() {
+  background(20, 15, 25);
+
+  updateNotationDurations();
+  updateScorePlayback();
+  updatePedalAndWalzeControls();
+
+  if (zimbelsternActive) {
+    zimbelAngle += 0.045;
+    if (millis() >= nextZimbelChimeTime) {
+      triggerZimbelBell();
+      nextZimbelChimeTime = millis() + random(150, 320);
+    }
+  }
+
+  if (showScoreOnly) {
+    drawFullScoreView();
+  } else {
+    noStroke();
+    for (let r = 380; r > 0; r -= 25) {
+      fill(255, 200, 100, (380 - r) * 0.035);
+      ellipse(width / 2, height / 2, r * 1.8, r * 1.4);
+    }
+
+    if (showStaff) drawScrollingStaff();
+    drawZimbelstern();
+    drawOrganPipes();
+    drawConsole();
+    drawTempoControl();
+    drawSwellAndWalzeControls();
+    drawPresetBar();
+    drawFloatingStopPanels();
+    updateAndDrawParticles();
+    drawInstructions();
+  }
+
+  drawStaffToggleButton();
+  drawMidiToggleButton();
+  drawPlaybackToggleButton();
+  drawHoldToggleButton();
+  drawMasterVolumeControl();
+  if (showMidiMenu) drawMidiSettingsMenu();
+}
+
+// LINKE STEUERBUTTONS OBEN (Noten, MIDI, Play/Stop, Halte-Modus)
+function drawStaffToggleButton() {
+  let bx = 10, by = 14, bw = 52, bh = 28;
+  let isHover = (mouseX >= bx && mouseX <= bx + bw && mouseY >= by && mouseY <= by + bh);
+  fill(showStaff ? (isHover ? color(85, 58, 35) : color(55, 35, 22, 235)) : color(35, 22, 18, 220));
+  stroke(showStaff ? color(210, 170, 85) : color(115, 90, 60));
+  strokeWeight(1.4);
+  rect(bx, by, bw, bh, 5);
+  noStroke();
+  fill(showStaff ? color(255, 225, 135) : color(160, 140, 115));
+  textAlign(CENTER, CENTER);
+  textSize(7.2);
+  textStyle(BOLD);
+  text("NOTEN", bx + bw / 2, by + 9);
+  textSize(6.8);
+  text(showStaff ? "AN [§]" : "AUS [§]", bx + bw / 2, by + 20);
+}
+
+function drawMidiToggleButton() {
+  let bx = 10, by = 47, bw = 52, bh = 28;
+  let isHover = (mouseX >= bx && mouseX <= bx + bw && mouseY >= by && mouseY <= by + bh);
+  let hasActiveMidi = (manual1MidiInputId !== "none" || manual2MidiInputId !== "none");
+  fill(showMidiMenu || hasActiveMidi ? (isHover ? color(85, 65, 38) : color(55, 42, 24, 235)) : color(35, 22, 18, 220));
+  stroke(hasActiveMidi ? color(120, 220, 130) : color(160, 125, 70));
+  strokeWeight(1.4);
+  rect(bx, by, bw, bh, 5);
+  noStroke();
+  fill(hasActiveMidi ? color(110, 240, 130) : (midiInputs.length > 0 ? color(255, 210, 90) : color(130, 110, 95)));
+  circle(bx + bw - 6, by + 6, 4.5);
+  fill(255, 225, 135);
+  textAlign(CENTER, CENTER);
+  textSize(7.6);
+  textStyle(BOLD);
+  text("MIDI", bx + bw / 2 - 2, by + 9);
+  textSize(6.5);
+  fill(hasActiveMidi ? color(160, 245, 175) : color(200, 180, 140));
+  text(midiInputs.length > 0 ? (midiInputs.length + " Ger.") : "Menü", bx + bw / 2, by + 20);
+}
+
+function drawPlaybackToggleButton() {
+  let bx = 10, by = 80, bw = 52, bh = 28;
+  let isHover = (mouseX >= bx && mouseX <= bx + bw && mouseY >= by && mouseY <= by + bh);
+  let hasNotes = playedEvents.length > 0;
+  if (isPlayingSequence) { fill(175, 55, 45, 240); stroke(255, 190, 130); }
+  else if (hasNotes) { fill(isHover ? color(75, 115, 70) : color(45, 75, 45, 235)); stroke(130, 215, 130); }
+  else { fill(35, 22, 18, 210); stroke(100, 80, 55); }
+  strokeWeight(1.4);
+  rect(bx, by, bw, bh, 5);
+  noStroke();
+  fill(isPlayingSequence ? 255 : (hasNotes ? color(190, 255, 190) : color(140, 125, 105)));
+  textAlign(CENTER, CENTER);
+  textSize(7.2);
+  textStyle(BOLD);
+  text(isPlayingSequence ? "■ STOP" : "▶ PLAY", bx + bw / 2, by + 9);
+  textSize(6.3);
+  text("[Space]", bx + bw / 2, by + 20);
+}
+
+function drawHoldToggleButton() {
+  let bx = 10, by = 113, bw = 52, bh = 28;
+  let isHover = (mouseX >= bx && mouseX <= bx + bw && mouseY >= by && mouseY <= by + bh);
+  fill(holdModeActive ? color(185, 125, 35, 240) : (isHover ? color(75, 52, 32) : color(35, 22, 18, 220)));
+  stroke(holdModeActive ? color(255, 230, 120) : color(115, 90, 60));
+  strokeWeight(1.4);
+  rect(bx, by, bw, bh, 5);
+  noStroke();
+  fill(holdModeActive ? 255 : color(185, 165, 130));
+  textAlign(CENTER, CENTER);
+  textSize(7.0);
+  textStyle(BOLD);
+  text("HALTE", bx + bw / 2, by + 9);
+  textSize(6.3);
+  text(holdModeActive ? "AN [Tab]" : "[Tab]", bx + bw / 2, by + 20);
+}
+
+function drawMidiSettingsMenu() {
+  let mx = 70, my = 47, mw = 255, mh = 166;
+  fill(28, 18, 16, 248);
+  stroke(220, 180, 85);
+  strokeWeight(1.8);
+  rect(mx, my, mw, mh, 8);
+  noStroke();
+  fill(255, 220, 125);
+  textAlign(LEFT, CENTER);
+  textSize(9.5);
+  textStyle(BOLD);
+  text("🎹 Web-MIDI Steuerung (" + midiStatusText + ")", mx + 10, my + 15);
+
+  fill(140, 50, 40);
+  rect(mx + mw - 23, my + 6, 17, 17, 4);
+  fill(255);
+  textAlign(CENTER, CENTER);
+  textSize(9);
+  text("✕", mx + mw - 14.5, my + 14.5);
+
+  let drawRow = (rowY, label, valueText, isHighlighted) => {
+    let hover = (mouseX >= mx + 8 && mouseX <= mx + mw - 8 && mouseY >= rowY && mouseY <= rowY + 21);
+    fill(hover ? color(85, 62, 42) : color(48, 32, 24));
+    stroke(isHighlighted ? color(130, 215, 140) : color(110, 85, 55));
+    strokeWeight(1);
+    rect(mx + 8, rowY, mw - 16, 21, 4);
+    noStroke();
+    fill(230, 205, 160);
+    textAlign(LEFT, CENTER);
+    textSize(8.2);
+    textStyle(BOLD);
+    text(label, mx + 14, rowY + 10.5);
+    fill(isHighlighted ? color(145, 245, 160) : color(255, 225, 130));
+    textAlign(RIGHT, CENTER);
+    textSize(8.2);
+    text(valueText + " ▸", mx + mw - 14, rowY + 10.5);
+  };
+
+  drawRow(my + 32, "I. Manual (HW):", getShortDeviceName(manual1MidiInputId, midiInputs), manual1MidiInputId !== "none");
+  drawRow(my + 58, "II. Manual (SW):", getShortDeviceName(manual2MidiInputId, midiInputs), manual2MidiInputId !== "none");
+  drawRow(my + 84, "MIDI-Rückleitung:", midiThruEnabled ? "AN (Ton zurück)" : "AUS", midiThruEnabled);
+  drawRow(my + 110, "MIDI-OUT Gerät:", getShortDeviceName(midiOutputId, midiOutputs), midiThruEnabled && midiOutputId !== "none");
+
+  let scanHover = (mouseX >= mx + 8 && mouseX <= mx + mw - 8 && mouseY >= my + 136 && mouseY <= my + 157);
+  fill(scanHover ? color(105, 80, 48) : color(65, 45, 28));
+  stroke(180, 140, 70);
+  strokeWeight(1);
+  rect(mx + 8, my + 136, mw - 16, 21, 4);
+  noStroke();
+  fill(255, 225, 140);
+  textAlign(CENTER, CENTER);
+  textSize(8.2);
+  textStyle(BOLD);
+  text("↻ MIDI-Geräte aktualisieren (88-Tasten Pool)", mx + mw / 2, my + 146.5);
+}
+
+function drawMasterVolumeControl() {
+  let bx = 678, by = 16, bw = 108, bh = 30;
+  fill(35, 20, 15, 235);
+  stroke(180, 140, 70);
+  strokeWeight(1.4);
+  rect(bx, by, bw, bh, 6);
+  noStroke();
+  fill(255, 220, 130);
+  textAlign(CENTER, CENTER);
+  textSize(7.5);
+  textStyle(BOLD);
+  text("MASTER VOL: " + round(masterVolume * 100) + "%", bx + bw / 2, by + 8);
+
+  let trackX = bx + 8, trackY = by + 20, trackW = bw - 16;
+  stroke(90, 70, 50);
+  strokeWeight(3);
+  line(trackX, trackY, trackX + trackW, trackY);
+
+  let fillW = map(masterVolume, 0.0, 1.5, 0, trackW);
+  stroke(masterVolume > 1.0 ? color(255, 160, 60) : color(255, 220, 110));
+  strokeWeight(3);
+  line(trackX, trackY, trackX + fillW, trackY);
+
+  fill(draggingMasterVol ? color(255, 240, 160) : color(255, 215, 100));
+  stroke(30);
+  strokeWeight(1);
+  circle(trackX + fillW, trackY, 9);
+}
+
+function drawSwellAndWalzeControls() {
+  let swX = 486, swY = 549, swW = 26, swH = 28;
+  fill(22, 12, 6);
+  stroke(180, 140, 70);
+  strokeWeight(1.2);
+  rect(swX, swY, swW, swH, 3);
+
+  let tiltOffset = lerp(0, 6, swellPedal);
+  let plateH = lerp(18, 11, swellPedal);
+  fill(draggingSwell ? color(255, 225, 130) : color(135, 95, 55));
+  stroke(230, 195, 120);
+  strokeWeight(1);
+  rect(swX + 2, swY + 2 + tiltOffset, swW - 4, plateH, 2);
+
+  stroke(50, 30, 15);
+  strokeWeight(0.8);
+  for (let ry = swY + 5 + tiltOffset; ry < swY + plateH + tiltOffset; ry += 3.5) {
+    line(swX + 5, ry, swX + swW - 5, ry);
+  }
+
+  noStroke();
+  fill(255, 225, 140);
+  textAlign(CENTER, CENTER);
+  textSize(6.2);
+  textStyle(BOLD);
+  text("SW " + round(swellPedal * 100) + "%", swX + swW / 2, swY + swH - 4);
+
+  let wX = 516, wY = 549, wW = 28, wH = 28;
+  fill(35, 20, 12);
+  stroke(180, 140, 70);
+  strokeWeight(1.2);
+  rect(wX, wY, wW, wH, 3);
+
+  let rollX = wX + 3, rollY = wY + 8, rollW = wW - 6, rollH = 13;
+  fill(crescendoStep === 16 ? color(215, 70, 50) : (crescendoStep > 0 ? color(175, 125, 65) : color(95, 65, 40)));
+  stroke(20);
+  strokeWeight(1);
+  rect(rollX, rollY, rollW, rollH, 3);
+
+  stroke(255, 225, 150, 180);
+  strokeWeight(1);
+  let phase = (crescendoStep * 2.5) % 4;
+  for (let ly = rollY + 2 + phase * 0.6; ly < rollY + rollH - 1; ly += 3.5) {
+    line(rollX + 2, ly, rollX + rollW - 2, ly);
+  }
+
+  noStroke();
+  fill(crescendoStep > 0 ? color(255, 230, 110) : color(210, 185, 135));
+  textAlign(CENTER, CENTER);
+  textSize(6.5);
+  textStyle(BOLD);
+  text("W:" + crescendoStep, wX + wW / 2, wY + 4.5);
+  textSize(5.5);
+  text(crescendoStep === 16 ? "TUTTI" : (crescendoStep === 0 ? "AUS" : "CRESC"), wX + wW / 2, wY + wH - 3.5);
+}
+
+function drawTempoControl() {
+  let boxX = 254, boxY = 549, boxW = 44, boxH = 28;
+  fill(55, 34, 20);
+  stroke(180, 140, 70);
+  strokeWeight(1.2);
+  rect(boxX, boxY, boxW, boxH, 4);
+
+  fill(255, 220, 130);
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(7);
+  textStyle(BOLD);
+  text("♩=" + currentBPM, boxX + boxW / 2, boxY + 6.5);
+
+  let hoverMinus = (mouseX >= boxX && mouseX <= boxX + 14 && mouseY >= boxY + 12 && mouseY <= boxY + boxH);
+  fill(hoverMinus ? color(160, 130, 85) : color(85, 55, 32));
+  rect(boxX + 2, boxY + 13, 13, 13, 2);
+  fill(255, 230, 170);
+  textSize(10);
+  text("-", boxX + 8.5, boxY + 19);
+
+  fill(210, 185, 135);
+  textSize(5.5);
+  text(getTempoMarking(currentBPM).slice(0, 4), boxX + boxW / 2, boxY + 19.5);
+
+  let hoverPlus = (mouseX >= boxX + 30 && mouseX <= boxX + boxW && mouseY >= boxY + 12 && mouseY <= boxY + boxH);
+  fill(hoverPlus ? color(160, 130, 85) : color(85, 55, 32));
+  rect(boxX + 29, boxY + 13, 13, 13, 2);
+  fill(255, 230, 170);
+  textSize(10);
+  text("+", boxX + 35.5, boxY + 19.5);
+}
+
+function drawChordEvent(nx, eventObj, staffY, lineSpacing, col, bgFillColor, headW, headH, stemH, showLabels) {
+  let notes = eventObj.notes;
+  if (!notes || notes.length === 0) return;
+
+  let minY = 9999, maxY = -9999, minVal = 32, hasAnyStem = false;
+  for (let item of notes) {
+    if (item.noteValue < minVal) minVal = item.noteValue;
+    if (item.noteValue >= 2) hasAnyStem = true;
+  }
+
+  let headXOffsets = new Array(notes.length).fill(0);
+  for (let i = 0; i < notes.length; i++) {
+    if (i > 0 && Math.abs(notes[i].staffStep - notes[i - 1].staffStep) === 1 && headXOffsets[i - 1] === 0) {
+      headXOffsets[i] = headW * 0.75;
+    }
+  }
+
+  for (let i = 0; i < notes.length; i++) {
+    let item = notes[i];
+    let ny = staffY + getStaffStepYOffset(item.staffStep, lineSpacing);
+    let noteX = nx + headXOffsets[i];
+    if (ny < minY) minY = ny;
+    if (ny > maxY) maxY = ny;
+
+    if (item.staffStep <= 0) {
+      stroke(col); strokeWeight(1.3);
+      for (let step = 0; step >= max(item.staffStep, -14); step -= 2) {
+        let ly = staffY + (5 - step * 0.5) * lineSpacing;
+        line(noteX - headW * 0.8, ly, noteX + headW * 0.8, ly);
+      }
+    }
+    if (item.staffStep >= 12) {
+      stroke(col); strokeWeight(1.3);
+      for (let step = 12; step <= min(item.staffStep, 26); step += 2) {
+        let ly = staffY + (5 - step * 0.5) * lineSpacing;
+        line(noteX - headW * 0.8, ly, noteX + headW * 0.8, ly);
+      }
+    }
+
+    if (item.sharp) {
+      noStroke(); fill(col); textAlign(CENTER, CENTER); textSize(headW * 0.92); textStyle(BOLD);
+      text("♯", noteX - headW * 0.85, ny);
+    }
+
+    push();
+    translate(noteX, ny);
+    rotate(item.noteValue === 1 ? 0 : -0.35);
+    if (item.noteValue <= 2) {
+      fill(bgFillColor); stroke(col); strokeWeight(1.8);
+      ellipse(0, 0, headW * 1.05, headH * 1.05);
+    } else {
+      noStroke(); fill(col);
+      ellipse(0, 0, headW, headH);
+    }
+    pop();
+  }
+
+  if (hasAnyStem) {
+    let stemX = nx + headW * 0.36;
+    let stemTopY = minY - stemH;
+    stroke(col); strokeWeight(1.8);
+    line(stemX, maxY - 1.5, stemX, stemTopY);
+
+    let numFlags = (minVal === 8) ? 1 : ((minVal === 16) ? 2 : ((minVal === 32) ? 3 : 0));
+    noFill(); stroke(col); strokeWeight(1.7);
+    for (let f = 0; f < numFlags; f++) {
+      let fy = stemTopY + f * 4.5;
+      bezier(stemX, fy, stemX + 5, fy + 2, stemX + 7, fy + 6, stemX + 4, fy + 10);
+    }
+  }
+
+  if (showLabels) {
+    noStroke(); fill(col); textAlign(CENTER, CENTER); textSize(8.5); textStyle(BOLD);
+    let label = notes.map(it => it.name).join(' ');
+    text(label, nx, hasAnyStem ? (minY - stemH - 7) : (minY - 12));
+  }
+}
+
+function drawScrollingStaff() {
+  let staffX = 88, staffY = 40, staffW = 572, lineSpacing = 12;
+  let panelBg = color(35, 25, 45);
+  fill(35, 25, 45, 235);
+  stroke(220, 180, 80);
+  strokeWeight(2);
+  rect(staffX - 18, staffY - 22, staffW + 26, 142, 12);
+
+  stroke(245, 230, 200);
+  strokeWeight(1.8);
+  for (let i = 0; i < 5; i++) line(staffX, staffY + i * lineSpacing, staffX + staffW, staffY + i * lineSpacing);
+
+  fill(255, 215, 100);
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(54);
+  text("𝄞", staffX + 20, staffY + 22);
+
+  fill(225, 195, 125);
+  textAlign(LEFT, CENTER);
+  textSize(9.2);
+  textStyle(BOLD);
+  let activeCount = activeVoicesMap.size;
+  let playBadge = isPlayingSequence ? "  |  ▶ WIEDERGABE" : (activeCount > 0 ? ("  |  " + activeCount + " Stimmen aktiv") : "");
+  text("♩=" + currentBPM + " (" + getTempoMarking(currentBPM) + ")  |  SW: " + round(swellPedal * 100) + "%  |  Walze: " + crescendoStep + "/16" + playBadge, staffX - 8, staffY - 12);
+
+  push();
+  let clipX = staffX + 58, clipW = staffW - 68, rightEdgeX = clipX + clipW - 22, eventDistance = 62;
+  let isAnyKeyCurrentlyDown = activeCount > 0;
+  let anchorIndex = isPlayingSequence ? playbackIndex : (playedEvents.length - 1);
+
+  for (let i = 0; i <= anchorIndex; i++) {
+    let indexInArray = anchorIndex - i;
+    let nx = rightEdgeX - i * eventDistance;
+    if (nx > clipX) {
+      let ev = playedEvents[indexInArray];
+      let isHighlighted = isPlayingSequence ? (indexInArray === playbackIndex) : (i === 0 && isAnyKeyCurrentlyDown);
+      drawChordEvent(nx, ev, staffY, lineSpacing, isHighlighted ? color(255, 220, 100) : color(230, 210, 180), panelBg, 13, 8.5, 22, true);
+    }
+  }
+  pop();
+}
+
+function drawFullScoreView() {
+  let paperBg = color(255, 248, 230);
+  fill(paperBg);
+  stroke(180, 140, 80);
+  strokeWeight(4);
+  rect(40, 52, 720, 540, 15);
+
+  let eventsPerSystem = 9, systemsPerPage = 4, eventsPerPage = eventsPerSystem * systemsPerPage;
+  let maxPages = max(1, ceil(playedEvents.length / eventsPerPage));
+  if (isPlayingSequence) currentScorePage = floor(playbackIndex / eventsPerPage);
+  currentScorePage = constrain(currentScorePage, 0, maxPages - 1);
+
+  fill(50, 30, 10); noStroke(); textAlign(CENTER); textSize(22); textStyle(BOLD);
+  text("Vollständige Partitur - Seite " + (currentScorePage + 1) + " / " + maxPages, width / 2, 86);
+
+  textAlign(LEFT); textSize(12);
+  text(getTempoMarking(currentBPM) + " (♩ = " + currentBPM + ")" + (isPlayingSequence ? "   [▶ Wiedergabe läuft…]" : ""), 80, 110);
+
+  let startY = 132, systemSpacing = 108, lineSpacing = 8, staffX = 80, staffW = 640;
+  let inkCol = color(40, 25, 10), activePlayCol = color(200, 45, 30);
+  let pageStartIdx = currentScorePage * eventsPerPage;
+
+  for (let lineIdx = 0; lineIdx < systemsPerPage; lineIdx++) {
+    let currStaffY = startY + lineIdx * systemSpacing;
+    if (showStaff) {
+      stroke(80, 60, 40); strokeWeight(1.4);
+      for (let l = 0; l < 5; l++) line(staffX, currStaffY + l * lineSpacing, staffX + staffW, currStaffY + l * lineSpacing);
+      fill(50, 30, 10); noStroke(); textAlign(CENTER, CENTER); textSize(44); textStyle(NORMAL);
+      text("𝄞", staffX + 18, currStaffY + 15);
+    }
+    let lineStartIdx = pageStartIdx + lineIdx * eventsPerSystem;
+    let lineEndIdx = min(lineStartIdx + eventsPerSystem, playedEvents.length);
+    let eventSpacing = (staffW - 80) / eventsPerSystem;
+
+    for (let i = lineStartIdx; i < lineEndIdx; i++) {
+      let nx = staffX + 75 + (i - lineStartIdx) * eventSpacing;
+      drawChordEvent(nx, playedEvents[i], currStaffY, lineSpacing, (isPlayingSequence && i === playbackIndex) ? activePlayCol : inkCol, paperBg, 10, 6.5, 17, true);
+    }
+  }
+
+  fill(120, 80, 30); noStroke(); textAlign(CENTER); textSize(14); textStyle(BOLD);
+  if (currentScorePage > 0) text("◄ [←] Vorherige Seite", 170, 565);
+  if (currentScorePage < maxPages - 1) text("Nächste Seite [→] ►", width - 170, 565);
+
+  fill(220, 190, 130); textSize(11.5); textStyle(NORMAL);
+  text("[Space] = Abspielen/Stopp  |  '#' = Zurück zur Orgel  |  [← / →] = Seite  |  [⌫] = Note löschen  |  '+' = Reset", width / 2, 622);
+}
+
+function drawPresetBar() {
+  let startBtnX = 236, btnSpacing = 33, btnW = 30, btnY = 598;
+  for (let i = 0; i < presetButtons.length; i++) {
+    let btn = presetButtons[i];
+    let bx = startBtnX + i * btnSpacing;
+    let isHover = (mouseX >= bx && mouseX <= bx + btnW && abs(mouseY - btnY) <= 10);
+
+    if (btn.id === 'set' && setModeActive) fill(210, 45, 45);
+    else if (btn.id === 'custom' && setModeActive) fill(255, 210, 90);
+    else if (isHover) fill(135, 110, 75);
+    else fill(65, 42, 25);
+
+    stroke(180, 140, 70);
+    strokeWeight(1.2);
+    rect(bx, btnY - 9, btnW, 18, 4);
+
+    let isBright = ((btn.id === 'custom' && setModeActive) || (btn.id === 'set' && setModeActive));
+    fill(isBright ? 255 : color(255, 225, 150));
+    noStroke();
+    textAlign(CENTER, CENTER);
+    textSize(7.6);
+    textStyle(BOLD);
+    text(btn.label, bx + btnW / 2, btnY - 2.5);
+
+    // Kleiner Hinweis auf die feste Numpad-Direktwahltaste (Num 0 .. Num 9)
+    fill(isBright ? color(255, 240, 220) : color(195, 170, 120));
+    textSize(5.4);
+    text("N" + btn.numHint, bx + btnW / 2, btnY + 5.2);
+  }
+}
+
+function drawZimbelstern() {
+  push();
+  translate(400, 198);
+  rotate(zimbelAngle);
+
+  if (zimbelsternActive) {
+    noStroke();
+    fill(255, 230, 120, 50 + sin(frameCount * 0.2) * 20);
+    circle(0, 0, 52);
+  }
+
+  stroke(90, 60, 15);
+  strokeWeight(1);
+  fill(zimbelsternActive ? color(255, 225, 90) : color(195, 155, 65));
+
+  beginShape();
+  let numPoints = 8;
+  for (let i = 0; i < numPoints * 2; i++) {
+    let r = (i % 2 === 0) ? 18 : 7.5;
+    let a = (TWO_PI / (numPoints * 2)) * i;
+    vertex(cos(a) * r, sin(a) * r);
+  }
+  endShape(CLOSE);
+
+  for (let i = 0; i < numPoints; i++) {
+    let a = (TWO_PI / numPoints) * i;
+    fill(zimbelsternActive ? color(245, 250, 255) : color(180, 185, 195));
+    noStroke();
+    circle(cos(a) * 18.5, sin(a) * 18.5, 4);
+  }
+
+  fill(180, 45, 35);
+  circle(0, 0, 5.5);
+  pop();
+}
+
+// 37 PROSPEKTPFEIFEN (Klassischer Prospekt)
+function drawOrganPipes() {
+  let startX = 200;
+  let pipeWidth = 9.9;
+  let spacing = 10.85;
+  let numPipes = 37;
+  let centerIdx = (numPipes - 1) / 2;
+
+  for (let i = 0; i < numPipes; i++) {
+    let x = startX + i * spacing;
+    let distCenter = abs(i - centerIdx);
+
+    let baseH;
+    if (distCenter <= 4) {
+      baseH = 236 - distCenter * 7.5;
+    } else if (distCenter >= 13) {
+      let towerDist = abs(distCenter - 15.5);
+      baseH = 224 - towerDist * 8.0;
+    } else {
+      let fieldNorm = abs(distCenter - 8.5) / 4.5;
+      baseH = 152 + fieldNorm * fieldNorm * 36;
+    }
+
+    let vibrate = 0;
+    let isActivePipe = false;
+
+    for (let voice of activeVoicesMap.values()) {
+      if (getMidiNoteMeta(voice.midi).pipe === i) {
+        isActivePipe = true;
+        break;
+      }
+    }
+
+    if (isActivePipe) {
+      vibrate = sin(frameCount * 0.32 + i) * 7;
+      let yTop = 458 - (baseH + vibrate);
+      drawSoundWave(x + pipeWidth / 2, yTop - 4);
+      if (random() < 0.40) {
+        particles.push(new GoldParticle(x + pipeWidth / 2, yTop));
+      }
+    }
+
+    let currentHeight = baseH + vibrate;
+    let yTop = 458 - currentHeight;
+
+    let pipeGrad = drawingContext.createLinearGradient(x, 0, x + pipeWidth, 0);
+    if (isActivePipe) {
+      pipeGrad.addColorStop(0, '#8888AA');
+      pipeGrad.addColorStop(0.3, '#FFFFFF');
+      pipeGrad.addColorStop(0.7, '#EEEEFF');
+      pipeGrad.addColorStop(1, '#666688');
+    } else {
+      pipeGrad.addColorStop(0, '#555565');
+      pipeGrad.addColorStop(0.3, '#EAEAEA');
+      pipeGrad.addColorStop(0.7, '#D0D0E0');
+      pipeGrad.addColorStop(1, '#333340');
+    }
+    drawingContext.fillStyle = pipeGrad;
+
+    stroke(20);
+    strokeWeight(0.8);
+    rect(x, yTop, pipeWidth, currentHeight, 1.5, 1.5, 0, 0);
+
+    let mouthY = yTop + currentHeight * 0.77;
+    fill(15, 10, 10);
+    triangle(x + 1.2, mouthY, x + pipeWidth - 1.2, mouthY, x + pipeWidth / 2, mouthY + 6.0);
+    fill(isActivePipe ? color(255, 230, 120) : color(210, 170, 70));
+    rect(x + 1.2, mouthY - 1.5, pipeWidth - 2.4, 1.5);
+  }
+}
+
+function drawSingleManual(x, y, w, h, whiteNoteIndices, blackKeysLayout, labelText) {
+  let numWhiteKeys = whiteNoteIndices.length;
+  let keyWidth = w / numWhiteKeys;
+
+  fill(225, 195, 125);
+  noStroke();
+  textAlign(RIGHT, CENTER);
+  textSize(9.5);
+  textStyle(BOLD);
+  text(labelText, x - 5, y + h / 2);
+
+  for (let i = 0; i < numWhiteKeys; i++) {
+    let kx = x + i * keyWidth;
+    let noteIdx = whiteNoteIndices[i];
+    let nDef = noteDefs[noteIdx];
+    let isPressed = heldKeys[noteIdx] || activeVoicesMap.has(nDef.manual + '_' + nDef.midi);
+
+    fill(isPressed ? color(255, 220, 120) : color(245));
+    stroke(40);
+    strokeWeight(1);
+    rect(kx, y, keyWidth - 1, h, 0, 0, 2, 2);
+
+    fill(isPressed ? 0 : 90);
+    noStroke();
+    textAlign(CENTER, CENTER);
+    textSize(7.5);
+    textStyle(BOLD);
+    text(nDef.key, kx + keyWidth / 2, y + h - 5.5);
+  }
+
+  let bkW = keyWidth * 0.64;
+  let bkH = h * 0.58;
+
+  for (let bk of blackKeysLayout) {
+    let bx = x + (bk.whiteSlot + 1) * keyWidth - bkW / 2;
+    let nDef = noteDefs[bk.noteIdx];
+    let isPressed = heldKeys[bk.noteIdx] || activeVoicesMap.has(nDef.manual + '_' + nDef.midi);
+
+    fill(isPressed ? color(255, 190, 70) : color(20));
+    stroke(10);
+    strokeWeight(1);
+    rect(bx, y, bkW, bkH, 0, 0, 2, 2);
+
+    fill(isPressed ? 0 : 220);
+    noStroke();
+    textAlign(CENTER, CENTER);
+    textSize(7);
+    textStyle(BOLD);
+    text(nDef.key, bx + bkW / 2, y + bkH - 5.5);
+  }
+}
+
+// ============================================================================
+// ZWEISPALTIGE REGISTER-PANELS LINKS (36 SW) & RECHTS (36 HW + Zimbelstern)
+// ============================================================================
+function drawFloatingStopPanels() {
+  // --- LINKES PANEL: II. SCHWELLWERK (36 Register = 2 Spalten à 18) ---
+  fill(35, 20, 15, 240);
+  stroke(180, 140, 70);
+  strokeWeight(1.5);
+  rect(8, PANEL_TOP_Y, PANEL_W, 386, 8);
+
+  fill(255, 220, 125);
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(8.2);
+  textStyle(BOLD);
+  text("II. SCHWELLWERK (36)", 8 + PANEL_W / 2, PANEL_TOP_Y + 9);
+
+  for (let i = 0; i < swellStops.length; i++) {
+    let st = swellStops[i];
+    let col = floor(i / 18);
+    let row = i % 18;
+    let cellX = 12 + col * 86;
+    let ry = STOP_START_Y + row * STOP_STEP_Y;
+    let isHover = (mouseX >= cellX && mouseX <= cellX + 84 && abs(mouseY - ry) <= 8.5);
+
+    fill(st.active ? color(255, 242, 200) : (isHover ? color(160, 145, 120) : color(115, 105, 92)));
+    stroke(25);
+    strokeWeight(0.8);
+    rect(cellX, ry - 7.2, 68, 14.4, 3);
+
+    fill(st.isReed ? color(175, 25, 25) : color(25, 15, 10));
+    noStroke();
+    textAlign(LEFT, CENTER);
+    textSize(6.5);
+    textStyle(BOLD);
+    text(st.label, cellX + 3, ry);
+
+    let knobX = st.active ? (cellX + 80) : (cellX + 73);
+    stroke(180);
+    strokeWeight(1.6);
+    line(cellX + 68, ry, knobX, ry);
+
+    fill(st.active ? color(255, 248, 225) : color(145, 135, 125));
+    stroke(20);
+    strokeWeight(0.9);
+    circle(knobX, ry, st.active ? 8.5 : 6.8);
+
+    fill(st.isReed ? color(190, 35, 35) : color(40));
+    noStroke();
+    circle(knobX, ry, 2.4);
+  }
+
+  for (let i = 0; i < couplers.length; i++) {
+    let cp = couplers[i];
+    let cx = 56 + i * 80;
+    let cy = 532;
+    fill(cp.active ? color(255, 220, 110) : color(95, 82, 70));
+    stroke(25);
+    strokeWeight(1);
+    rect(cx - 34, cy - 7.0, 68, 14, 4);
+
+    fill(cp.active ? 0 : 225);
+    noStroke();
+    textAlign(CENTER, CENTER);
+    textSize(8.0);
+    textStyle(BOLD);
+    text(cp.label, cx, cy);
+  }
+
+  // --- RECHTES PANEL: I. HAUPTWERK (36 Register = 2 Spalten à 18 + Zimbelstern) ---
+  fill(35, 20, 15, 240);
+  stroke(180, 140, 70);
+  strokeWeight(1.5);
+  rect(616, PANEL_TOP_Y, PANEL_W, 386, 8);
+
+  fill(255, 220, 125);
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(8.2);
+  textStyle(BOLD);
+  text("I. HAUPTWERK (36)", 616 + PANEL_W / 2, PANEL_TOP_Y + 9);
+
+  for (let i = 0; i < greatStops.length; i++) {
+    let st = greatStops[i];
+    let col = floor(i / 18);
+    let row = i % 18;
+    let cellX = 618 + col * 86;
+    let ry = STOP_START_Y + row * STOP_STEP_Y;
+    let isHover = (mouseX >= cellX && mouseX <= cellX + 84 && abs(mouseY - ry) <= 8.5);
+
+    fill(st.active ? color(255, 242, 200) : (isHover ? color(160, 145, 120) : color(115, 105, 92)));
+    stroke(25);
+    strokeWeight(0.8);
+    rect(cellX + 16, ry - 7.2, 68, 14.4, 3);
+
+    fill(st.isReed ? color(175, 25, 25) : color(25, 15, 10));
+    noStroke();
+    textAlign(RIGHT, CENTER);
+    textSize(6.5);
+    textStyle(BOLD);
+    text(st.label, cellX + 81, ry);
+
+    let knobX = st.active ? (cellX + 4) : (cellX + 11);
+    stroke(180);
+    strokeWeight(1.6);
+    line(cellX + 16, ry, knobX, ry);
+
+    fill(st.active ? color(255, 248, 225) : color(145, 135, 125));
+    stroke(20);
+    strokeWeight(0.9);
+    circle(knobX, ry, st.active ? 8.5 : 6.8);
+
+    fill(st.isReed ? color(190, 35, 35) : color(40));
+    noStroke();
+    circle(knobX, ry, 2.4);
+  }
+
+  let zy = 532;
+  let isZimbelHover = (mouseX >= 618 && mouseX <= 788 && abs(mouseY - zy) <= 9.0);
+  fill(zimbelsternActive ? color(255, 225, 110) : (isZimbelHover ? color(150, 130, 95) : color(100, 88, 72)));
+  stroke(25);
+  strokeWeight(1);
+  rect(636, zy - 7.0, 150, 14, 4);
+
+  fill(zimbelsternActive ? color(60, 30, 0) : color(240, 225, 195));
+  noStroke();
+  textAlign(RIGHT, CENTER);
+  textSize(8.0);
+  textStyle(BOLD);
+  text("✦ Zimbelstern [*]", 780, zy);
+
+  let zKnobX = zimbelsternActive ? 623 : 631;
+  stroke(220, 185, 80);
+  strokeWeight(2.0);
+  line(636, zy, zKnobX, zy);
+
+  fill(zimbelsternActive ? color(255, 235, 120) : color(160, 145, 120));
+  stroke(20);
+  strokeWeight(1.0);
+  circle(zKnobX, zy, zimbelsternActive ? 10.0 : 7.6);
+}
+
+function drawConsole() {
+  stroke(20);
+  strokeWeight(2);
+  fill(80, 40, 20);
+  rect(192, 456, 416, 130, 10, 10, 0, 0);
+
+  fill(40, 20, 10);
+  rect(250, 460, 300, 126);
+
+  let m2White = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17];
+  let m2Black = [
+    { whiteSlot: 0, noteIdx: 1 }, { whiteSlot: 1, noteIdx: 3 }, { whiteSlot: 3, noteIdx: 6 },
+    { whiteSlot: 4, noteIdx: 8 }, { whiteSlot: 5, noteIdx: 10 }, { whiteSlot: 7, noteIdx: 13 },
+    { whiteSlot: 8, noteIdx: 15 }, { whiteSlot: 10, noteIdx: 18 }
+  ];
+  drawSingleManual(285, 468, 232, 34, m2White, m2Black, "II");
+
+  let m1White = [19, 21, 23, 24, 26, 28, 30, 31, 33, 35, 36];
+  let m1Black = [
+    { whiteSlot: 0, noteIdx: 20 }, { whiteSlot: 1, noteIdx: 22 }, { whiteSlot: 3, noteIdx: 25 },
+    { whiteSlot: 4, noteIdx: 27 }, { whiteSlot: 5, noteIdx: 29 }, { whiteSlot: 7, noteIdx: 32 },
+    { whiteSlot: 8, noteIdx: 34 }, { whiteSlot: 10, noteIdx: 37 }
+  ];
+  drawSingleManual(285, 507, 232, 34, m1White, m1Black, "I");
+
+  fill(60, 35, 20);
+  rect(302, 550, 180, 26);
+  for (let px = 309; px < 476; px += 14) {
+    fill(210, 190, 150);
+    rect(px, 550, 6.5, 22);
+    fill(30);
+    rect(px + 7.5, 550, 4.5, 13);
+  }
+
+  for (let ry = 478; ry <= 513; ry += 17) {
+    fill(230);
+    circle(262, ry, 8);
+    circle(538, ry, 8);
+    fill(180, 40, 40);
+    circle(262, ry, 2.5);
+    circle(538, ry, 2.5);
+  }
+}
+
+function drawInstructions() {
+  fill(255, 220, 130);
+  noStroke();
+  textAlign(CENTER);
+  textSize(9.2);
+  text("Setzer: [Num 0–9] (9=Tutti)  |  [Space]=Play  |  [Tab]=Halte  |  '*'=Zimbel  |  SW:[←/→]  |  Walze:[↑/↓]  |  '#'=Partitur", width / 2, 632);
+}
+
+function drawSoundWave(x, y) {
+  noFill();
+  stroke(255, 220, 120, 180);
+  strokeWeight(1.8);
+  let size = (frameCount % 20) * 1.1;
+  ellipse(x, y, size * 1.4, size * 0.45);
+}
+
+function updateAndDrawParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    let p = particles[i];
+    p.update();
+    p.display();
+    if (p.isDead()) particles.splice(i, 1);
+  }
+}
+
+class GoldParticle {
+  constructor(x, y) {
+    this.x = x + random(-2, 2);
+    this.y = y;
+    this.vx = random(-0.5, 0.5);
+    this.vy = random(-1.8, -0.6);
+    this.alpha = 255;
+    this.size = random(2.5, 5);
+  }
+  update() { this.x += this.vx; this.y += this.vy; this.alpha -= 5; }
+  display() { noStroke(); fill(255, 220, 120, this.alpha); circle(this.x, this.y, this.size); }
+  isDead() { return this.alpha <= 0; }
+}
+
+
+//-------Bis hier einfügen-----------------------
+
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/p5@2.3.2/lib/p5.js">
+
+</script>
+
+</body>
+
+</html>
